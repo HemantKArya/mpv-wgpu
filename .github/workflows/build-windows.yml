@@ -79,14 +79,19 @@ jobs:
           python3 - <<'PY'
           import os, shutil, subprocess
           prefix = os.environ.get("MINGW_PREFIX", "/clang64")
-          out = subprocess.check_output(["ldd", "mpv/build/libmpv-2.dll"], text=True)
-          for line in out.splitlines():
-              parts = line.split("=>")
-              if len(parts) < 2:
+          seen = set()
+          for target in ["mpv/build/libmpv-2.dll", "mpv/build/mpv.exe"]:
+              if not os.path.exists(target):
                   continue
-              path = parts[1].strip().split(" (")[0].strip()
-              if path.lower().startswith(prefix.lower()):
-                  shutil.copy2(path, "bundle-dlls/")
+              out = subprocess.check_output(["ldd", target], text=True)
+              for line in out.splitlines():
+                  parts = line.split("=>")
+                  if len(parts) < 2:
+                      continue
+                  path = parts[1].strip().split(" (")[0].strip()
+                  if path.lower().startswith(prefix.lower()) and path not in seen:
+                      seen.add(path)
+                      shutil.copy2(path, "bundle-dlls/")
           PY
           python3 - <<'PY' || true
           import re, subprocess

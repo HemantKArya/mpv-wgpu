@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g. 0.1.0 or 2026.12.06)'
-        required: true
+        description: 'Version tag (e.g. 0.1.0 or 2026.12.06; defaults to UTC date)'
+        required: false
+        default: ''
         type: string
       skip_linux:
         description: 'Skip Linux build'
@@ -41,7 +42,7 @@ permissions:
 jobs:
   prepare:
     name: Resolve Release Version
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -53,6 +54,9 @@ jobs:
             VER="${TAG#v}"
           else
             VER="${{ inputs.version }}"
+            if [[ -z "$VER" ]]; then
+              VER="$(date -u +%Y.%m.%d)"
+            fi
             VER="${VER#v}"
             TAG="v${VER}"
           fi
@@ -138,14 +142,29 @@ jobs:
           cat > release-notes.md <<EOF
           # mpv-wgpu + libmpv ${TAG}
 
-          Cross-platform prebuilt **libmpv** SDKs (compatible with \`libmpv-bins\`) and standalone **mpv** CLI player binaries powered by **wgpu**, Rust async streaming (\`mpv-net\`), lock-free audio DSP (\`mpv-audio\`), safe parsers (\`mpv-parse\`), sharded cache (\`mpv-cache\`), and Tokio IPC (\`mpv-ipc\`).
+          Cross-platform prebuilt **libmpv** SDKs (compatible with \`libmpv-bins\`) and standalone **mpv** CLI/desktop executables powered by **wgpu**, Rust async streaming (\`mpv-net\`), lock-free audio DSP (\`mpv-audio\`), safe parsers (\`mpv-parse\`), sharded cache (\`mpv-cache\`), and Tokio IPC (\`mpv-ipc\`).
 
-          ## Artifacts
+          ## Standalone \`mpv\` Executables
 
           | File | Size | SHA-256 |
           | --- | --- | --- |
           EOF
-          for f in release-files/*.tar.gz release-files/*.zip; do
+          for f in release-files/mpv-*.tar.gz release-files/mpv-*.zip; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            size="$(du -h "$f" | cut -f1)"
+            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16)..."
+            echo "| \`${name}\` | ${size} | \`${sha}\` |" >> release-notes.md
+          done
+
+          cat >> release-notes.md <<EOF
+
+          ## Embeddable \`libmpv\` SDKs
+
+          | File | Size | SHA-256 |
+          | --- | --- | --- |
+          EOF
+          for f in release-files/libmpv-*.tar.gz; do
             [ -f "$f" ] || continue
             name="$(basename "$f")"
             size="$(du -h "$f" | cut -f1)"
@@ -167,10 +186,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          name: "mpv-wgpu ${VER}"
+          name: "mpv-wgpu ${{ needs.prepare.outputs.tag }}"
           body_path: release-notes.md
           draft: ${{ inputs.draft || false }}
           files: release-files/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VER: ${{ needs.prepare.outputs.version }}
