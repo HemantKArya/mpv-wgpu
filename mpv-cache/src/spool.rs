@@ -48,6 +48,7 @@ impl IndexedDiskSpool {
                 .open(&candidate)
             {
                 Ok(file) => {
+                    #[cfg_attr(not(unix), allow(unused_mut))]
                     let mut unlink_on_drop = unlink_mode >= 1;
                     if unlink_mode >= 2 {
                         #[cfg(unix)]

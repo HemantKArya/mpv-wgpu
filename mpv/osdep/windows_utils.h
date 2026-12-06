@@ -50,4 +50,8 @@ bool mp_w32_create_anon_pipe(HANDLE *server, HANDLE *client,
 // resolvable shell link, otherwise returns NULL.
 wchar_t *mp_w32_get_shell_link_target(wchar_t *path);
 
+// Pin loaded transitive DLLs (e.g. ggml) that install non-restorable
+// process-global CRT handlers so unloading/reloading libmpv is safe.
+void mp_w32_pin_non_unloadable_deps(void);
+
 #endif

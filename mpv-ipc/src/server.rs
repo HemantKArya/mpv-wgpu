@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
@@ -18,7 +18,9 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::sync::{watch, Notify};
 
+#[cfg(unix)]
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
 const OUTBOUND_QUEUE_CAP: usize = 256;
 
 #[derive(Copy, Clone)]
@@ -34,6 +36,7 @@ pub struct IpcCallbacks {
 unsafe impl Send for IpcCallbacks {}
 unsafe impl Sync for IpcCallbacks {}
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct SharedState {
     cbs: IpcCallbacks,
     next_client_id: AtomicU64,
@@ -45,12 +48,6 @@ struct SharedState {
 pub struct IpcServer {
     shared: Arc<SharedState>,
     shutdown_tx: watch::Sender<bool>,
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-struct _KeepFieldsUsed {
-    _cbs: Option<IpcCallbacks>,
-    _next_id: AtomicU64,
 }
 
 impl IpcServer {
