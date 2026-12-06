@@ -43,7 +43,8 @@ jobs:
             pkg-config meson ninja-build python3 patchelf \
             libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libavdevice-dev \
-            libass-dev libluajit-5.1-dev libuchardet-dev liblcms2-dev \
+            libass-dev libluajit-5.1-dev libmujs-dev libuchardet-dev liblcms2-dev \
+            libjpeg-dev libva-dev libdrm-dev \
             libarchive-dev libbluray-dev libdvdnav-dev libdvdread-dev \
             libpipewire-0.3-dev libpulse-dev libasound2-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
@@ -60,6 +61,7 @@ jobs:
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
+            -Djavascript=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs

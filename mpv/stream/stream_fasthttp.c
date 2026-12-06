@@ -507,7 +507,20 @@ static int open_f(struct stream *s)
     MpvNetStream *ns = NULL;
     MpvNetAbrStream *abr = NULL;
 
-    if (opts->abr == 2 && is_manifest_url(s->url)) {
+    bool wants_abr = false;
+    if (is_manifest_url(s->url)) {
+        if (opts->abr == 2) {
+            wants_abr = true;
+        } else if (opts->abr == 0 &&
+                   bstr_case_startswith(bstr0(s->url), bstr0("https://")) &&
+                   !avio_find_protocol_name("https://example.com"))
+        {
+            wants_abr = true;
+            MP_VERBOSE(s, "[fasthttp-abr] FFmpeg lacks HTTPS protocol support; using rustls ABR\n");
+        }
+    }
+
+    if (wants_abr) {
         MpvNetAbrMode amode = (MpvNetAbrMode)opts->abr_mode;
         uint64_t acap = opts->abr_cap > 0 ? (uint64_t)opts->abr_cap : 0;
         // Integrate standard --hls-bitrate option when --abr-mode=auto

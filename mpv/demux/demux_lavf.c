@@ -250,6 +250,7 @@ typedef struct lavf_priv {
     bool own_stream;
     bool is_dvd_bd;
     bool is_dvd;
+    bool stream_time_seek;
     char *filename;
     struct format_hack format_hack;
     const AVInputFormat *avif;
@@ -1704,6 +1705,19 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
         duration = (double)priv->avfc->duration / AV_TIME_BASE;
     demuxer->duration = duration;
 
+    if (priv->stream && !priv->stream->seekable &&
+        strcmp(priv->stream->info->name, "fasthttp") == 0)
+    {
+        double stream_dur = -1;
+        if (stream_control(priv->stream, STREAM_CTRL_GET_TIME_LENGTH, &stream_dur) == STREAM_OK &&
+            stream_dur > 0)
+        {
+            demuxer->duration = stream_dur;
+            demuxer->seekable = true;
+            priv->stream_time_seek = true;
+        }
+    }
+
     if (demuxer->duration < 0 && priv->format_hack.no_seek_on_no_duration)
         demuxer->seekable = false;
 
@@ -1922,6 +1936,26 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
     int avsflags = 0;
     int64_t seek_pts_av = 0;
     int seek_stream = -1;
+
+    if (priv->stream_time_seek && priv->stream) {
+        double target = seek_pts;
+        if (flags & SEEK_FACTOR) {
+            target = demuxer->duration > 0 ? seek_pts * demuxer->duration : 0.0;
+        } else if (demuxer->start_time != MP_NOPTS_VALUE) {
+            target -= demuxer->start_time;
+        }
+        if (target < 0)
+            target = 0;
+        if (stream_control(priv->stream, STREAM_CTRL_SEEK_TO_TIME, &target) == STREAM_OK) {
+            stream_drop_buffers(priv->stream);
+            avio_flush(priv->avfc->pb);
+            avformat_flush(priv->avfc);
+            priv->avfc->pb->eof_reached = 0;
+            priv->avfc->pb->error = 0;
+            reset_dovi_split_state(demuxer);
+        }
+        return;
+    }
 
     if (priv->any_ts_fixed)  {
         // helpful message to piss of users

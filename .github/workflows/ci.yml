@@ -74,7 +74,8 @@ jobs:
             pkg-config meson ninja-build python3 patchelf \
             libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libavdevice-dev \
-            libass-dev libluajit-5.1-dev libuchardet-dev liblcms2-dev \
+            libass-dev libluajit-5.1-dev libmujs-dev libuchardet-dev liblcms2-dev \
+            libjpeg-dev libva-dev libdrm-dev \
             libarchive-dev libbluray-dev libdvdnav-dev libdvdread-dev \
             libpipewire-0.3-dev libpulse-dev libasound2-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
@@ -91,6 +92,7 @@ jobs:
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
+            -Djavascript=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
 
@@ -142,7 +144,7 @@ jobs:
       - name: Install dependencies
         run: |
           brew install -q pkgconf meson ninja ffmpeg libass luajit mujs \
-            little-cms2 uchardet libarchive libbluray libdvdnav rubberband zimg dylibbundler
+            little-cms2 jpeg-turbo uchardet libarchive libbluray libdvdnav rubberband zimg dylibbundler
 
       - name: Configure & compile mpv + libmpv
         run: |
@@ -165,6 +167,7 @@ jobs:
       - name: Bundle dylib dependencies & create macos bundle
         run: |
           meson compile -C mpv/build macos-bundle || true
+          strip -x mpv/build/mpv mpv/build/libmpv.2.dylib || true
           mkdir -p bundle-dylibs
           cp -a mpv/build/libmpv*.dylib bundle-dylibs/
           dylibbundler -of -cd -b -x mpv/build/libmpv.2.dylib -d bundle-dylibs -p '@loader_path' || true
@@ -228,8 +231,11 @@ jobs:
             libarchive:p
             libdvdnav:p
             lcms2:p
-            lua51:p
+            libbluray:p
+            libjpeg-turbo:p
+            luajit:p
             meson:p
+            mujs:p
             ninja:p
             pkgconf:p
             python:p
@@ -246,15 +252,17 @@ jobs:
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=enabled \
+            -Dlua=luajit \
+            -Djavascript=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
 
       - name: Run meson tests
         run: meson test -C mpv/build --print-errorlogs
 
-      - name: Collect runtime DLLs & generate MSVC import library
+      - name: Strip binaries, collect runtime DLLs & generate MSVC import library
         run: |
+          llvm-strip --strip-unneeded mpv/build/libmpv-2.dll mpv/build/mpv.exe || true
           mkdir -p bundle-dlls
           python3 - <<'PY'
           import os, shutil, subprocess

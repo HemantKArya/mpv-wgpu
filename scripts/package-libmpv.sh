@@ -164,7 +164,10 @@ case "$PLATFORM" in
     if [ "$WITH_CLI" = true ] && [ -f "$BUILD_DIR/mpv" ]; then
       mkdir -p "$CLI_STAGING/bin" "$CLI_STAGING/lib"
       cp -p "$BUILD_DIR/mpv" "$CLI_STAGING/bin/mpv"
-      cp -a "$STAGING/lib/"* "$CLI_STAGING/lib/"
+      if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
+        cp -a "$BUNDLE_LIBS_DIR"/*.so* "$CLI_STAGING/lib/" 2>/dev/null || true
+      fi
+      rmdir "$CLI_STAGING/lib" 2>/dev/null || true
       cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN/../lib' "$CLI_STAGING/bin/mpv" 2>/dev/null || true
@@ -198,7 +201,9 @@ case "$PLATFORM" in
     if [ "$WITH_CLI" = true ] && [ -f "$BUILD_DIR/mpv.exe" ]; then
       cp -p "$BUILD_DIR/mpv.exe" "$CLI_STAGING/"
       [ -f "$BUILD_DIR/mpv.com" ] && cp -p "$BUILD_DIR/mpv.com" "$CLI_STAGING/"
-      cp -p "$STAGING/bin/"*.dll "$CLI_STAGING/" 2>/dev/null || true
+      if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
+        cp -p "$BUNDLE_LIBS_DIR"/*.dll "$CLI_STAGING/" 2>/dev/null || true
+      fi
       cp -p "$MPV_DIR/etc"/mpv-*.bat "$CLI_STAGING/" 2>/dev/null || true
       cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v zip >/dev/null 2>&1; then
@@ -247,7 +252,10 @@ PY
       if [ -f "$BUILD_DIR/mpv" ]; then
         mkdir -p "$CLI_STAGING/bin" "$CLI_STAGING/lib"
         cp -p "$BUILD_DIR/mpv" "$CLI_STAGING/bin/mpv"
-        cp -a "$STAGING/lib/"* "$CLI_STAGING/lib/"
+        if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
+          cp -a "$BUNDLE_LIBS_DIR"/*.dylib "$CLI_STAGING/lib/" 2>/dev/null || true
+        fi
+        rmdir "$CLI_STAGING/lib" 2>/dev/null || true
       fi
       cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       tar -czf "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.tar.gz" -C "$CLI_STAGING" .

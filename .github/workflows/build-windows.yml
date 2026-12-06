@@ -50,8 +50,11 @@ jobs:
             libarchive:p
             libdvdnav:p
             lcms2:p
-            lua51:p
+            libbluray:p
+            libjpeg-turbo:p
+            luajit:p
             meson:p
+            mujs:p
             ninja:p
             pkgconf:p
             python:p
@@ -68,13 +71,15 @@ jobs:
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=enabled \
+            -Dlua=luajit \
+            -Djavascript=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs
 
-      - name: Collect runtime DLLs & generate MSVC import library
+      - name: Strip binaries, collect runtime DLLs & generate MSVC import library
         run: |
+          llvm-strip --strip-unneeded mpv/build/libmpv-2.dll mpv/build/mpv.exe || true
           mkdir -p bundle-dlls
           python3 - <<'PY'
           import os, shutil, subprocess
