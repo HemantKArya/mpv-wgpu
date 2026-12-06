@@ -1391,5 +1391,237 @@ fn test_disk_spill_does_not_block_ram_reads() {
         assert!(n > 0);
         boff += n;
     }
-    assert_eq!(&back[..], &payload[back_pos as usize..back_pos as usize + 64 * 1024]);
+    assert_eq!(
+        &back[..],
+        &payload[back_pos as usize..back_pos as usize + 64 * 1024]
+    );
+}
+
+#[test]
+fn test_abr_seek_after_eof_and_lru_cache_hit() {
+    let seg0 = Arc::new(make_deterministic_payload(32 * 1024));
+    let seg1 = Arc::new(make_deterministic_payload(32 * 1024));
+    let seg2 = Arc::new(vec![0xCDu8; 32 * 1024]);
+    let seg3 = Arc::new(vec![0xEFu8; 32 * 1024]);
+    let seg_reqs = Arc::new(AtomicU32::new(0));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (s0, s1, s2, s3) = (
+        Arc::clone(&seg0),
+        Arc::clone(&seg1),
+        Arc::clone(&seg2),
+        Arc::clone(&seg3),
+    );
+    let rc = Arc::clone(&seg_reqs);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let (s0, s1, s2, s3) = (
+                Arc::clone(&s0),
+                Arc::clone(&s1),
+                Arc::clone(&s2),
+                Arc::clone(&s3),
+            );
+            let rc = Arc::clone(&rc);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (ct, body): (&str, Vec<u8>) = match path {
+                        "/index.m3u8" => (
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXTINF:4.0,\nseg3.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                        ),
+                        "/seg0.ts" => {
+                            rc.fetch_add(1, Ordering::Relaxed);
+                            ("video/mp2t", (*s0).clone())
+                        }
+                        "/seg1.ts" => {
+                            rc.fetch_add(1, Ordering::Relaxed);
+                            ("video/mp2t", (*s1).clone())
+                        }
+                        "/seg2.ts" => {
+                            rc.fetch_add(1, Ordering::Relaxed);
+                            ("video/mp2t", (*s2).clone())
+                        }
+                        "/seg3.ts" => {
+                            rc.fetch_add(1, Ordering::Relaxed);
+                            ("video/mp2t", (*s3).clone())
+                        }
+                        _ => ("text/plain", b"not found".to_vec()),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || sock.write_all(&body).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let abr = AbrStream::open(
+        &format!("http://{addr}/index.m3u8"),
+        NetClientConfig::default(),
+        AbrMode::Auto,
+    )
+    .unwrap();
+
+    // Pass 1: drain complete playlist to EOF.
+    let mut pass1 = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = abr.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        pass1.extend_from_slice(&buf[..n]);
+    }
+    let mut expected_all = Vec::new();
+    expected_all.extend_from_slice(&seg0);
+    expected_all.extend_from_slice(&seg1);
+    expected_all.extend_from_slice(&seg2);
+    expected_all.extend_from_slice(&seg3);
+    assert_eq!(pass1, expected_all);
+
+    // Wait longer than the old 100 ms worker-exit timeout to verify worker stays parked at EOF.
+    std::thread::sleep(Duration::from_millis(200));
+    let reqs_before = seg_reqs.load(Ordering::Relaxed);
+
+    // Pass 2: seek back to 5.0s (seg1) and read to EOF again; must hit 32 MiB LRU with 0 HTTP fetches.
+    let landed = abr.seek_time(5.0).unwrap();
+    assert!((landed - 4.0).abs() < 0.01);
+    let mut pass2 = Vec::new();
+    loop {
+        let n = abr.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        pass2.extend_from_slice(&buf[..n]);
+    }
+    let mut expected_tail = Vec::new();
+    expected_tail.extend_from_slice(&seg1);
+    expected_tail.extend_from_slice(&seg2);
+    expected_tail.extend_from_slice(&seg3);
+    assert_eq!(pass2, expected_tail);
+    assert_eq!(
+        seg_reqs.load(Ordering::Relaxed),
+        reqs_before,
+        "Expected post-EOF backward seek to serve entirely from ABR LRU cache without HTTP fetches"
+    );
+    assert!(abr.stats().cache_hits >= 3);
+}
+
+#[test]
+fn test_range_206_auto_disk_spill_backward_seek() {
+    let payload = Arc::new(make_deterministic_payload(2 * 1024 * 1024));
+    let req_count = Arc::new(AtomicU32::new(0));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    let rc = Arc::clone(&req_count);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let d = Arc::clone(&data);
+            let rc = Arc::clone(&rc);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = d.len() - 1;
+                    for line in req.lines() {
+                        if let Some(rest) = line
+                            .strip_prefix("Range: bytes=")
+                            .or_else(|| line.strip_prefix("range: bytes="))
+                        {
+                            let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                        }
+                    }
+                    let slice = &d[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                        d.len(),
+                        slice.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || sock.write_all(slice).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        chunk_size: 256 * 1024,
+        max_cache_bytes: 512 * 1024,
+        disk_cache_mode: mpv_net::DiskCacheMode::Auto,
+        prefetch_tail: false,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s = FastHttpStream::open(&format!("http://{addr}/range_spill.mp4"), cfg).unwrap();
+
+    let mut got = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < got.len() {
+        let n = s.read(&mut got[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(got, *payload);
+
+    let st = s.stats();
+    assert!(
+        st.cached_disk_bytes > 0,
+        "Expected 206 Partial stream with DiskCacheMode::Auto to spill evicted chunks to disk"
+    );
+
+    let reqs_before = req_count.load(Ordering::Relaxed);
+    assert_eq!(s.seek(0).unwrap(), 0);
+    let mut head = vec![0u8; 256 * 1024];
+    let mut hoff = 0usize;
+    while hoff < head.len() {
+        let n = s.read(&mut head[hoff..]).unwrap();
+        assert!(n > 0);
+        hoff += n;
+    }
+    assert_eq!(&head[..], &payload[..256 * 1024]);
+    assert_eq!(
+        req_count.load(Ordering::Relaxed),
+        reqs_before,
+        "Expected backward seek on spilled 206 stream to trigger 0 extra HTTP requests"
+    );
 }

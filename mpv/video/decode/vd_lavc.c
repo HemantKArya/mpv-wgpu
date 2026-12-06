@@ -1192,13 +1192,17 @@ static void prepare_decoding(struct mp_filter *vd)
     int drop = ctx->framedrop_flags;
     if (drop == 1) {
         avctx->skip_frame = opts->framedrop;    // normal framedrop
+        avctx->skip_loop_filter = opts->skip_loop_filter;
     } else if (drop == 2) {
         avctx->skip_frame = AVDISCARD_NONREF;   // hr-seek framedrop
+        if (opts->skip_loop_filter < AVDISCARD_NONREF)
+            avctx->skip_loop_filter = AVDISCARD_NONREF;
         // Can be much more aggressive for true intra codecs.
         if (ctx->intra_only)
             avctx->skip_frame = AVDISCARD_ALL;
     } else {
         avctx->skip_frame = ctx->skip_frame;    // normal playback
+        avctx->skip_loop_filter = opts->skip_loop_filter;
     }
 
     if (ctx->hwdec_request_reinit)

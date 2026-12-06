@@ -140,7 +140,7 @@ const struct m_sub_options demux_conf = {
     .defaults = &(const struct demux_opts){
         .enable_cache = -1, // auto
         .max_bytes = 150 * 1024 * 1024,
-        .max_bytes_bw = 50 * 1024 * 1024,
+        .max_bytes_bw = 150 * 1024 * 1024,
         .donate_fw = true,
         .min_secs = 1.0,
         .min_secs_cache = 1000.0 * 60 * 60,
@@ -248,6 +248,7 @@ struct demux_internal {
 
     atomic_bool seeking;        // there's a seek queued; read unlocked
                                 // by demux_read_interrupted()
+    bool seeking_for_resume;    // true when seeking silently to resume a cached range
     int seek_flags;             // flags for next seek (if seeking==true)
     double seek_pts;
 
@@ -1859,7 +1860,8 @@ static void attempt_range_joining(struct demux_internal *in)
                     // Do some additional checks as a (imperfect) sanity check
                     // in case pos/dts are not "correct" across the ranges (we
                     // never actually check that).
-                    if (dp->dts != end->dts || dp->pos != end->pos ||
+                    if ((ds->global_correct_dts && dp->dts != end->dts) ||
+                        (ds->global_correct_pos && dp->pos != end->pos) ||
                         dp->pts != end->pts)
                     {
                         MP_WARN(in,
@@ -1961,10 +1963,15 @@ static void attempt_range_joining(struct demux_internal *in)
 
     update_seek_ranges(current);
 
-    // Move demuxing position to after the current range.
-    in->seeking = true;
-    in->seek_flags = SEEK_HR;
-    in->seek_pts = next->seek_end - 1.0;
+    // Move demuxing position to after the current range unless already at EOF.
+    if (current->is_eof) {
+        in->eof = true;
+    } else {
+        in->seeking = true;
+        in->seeking_for_resume = true;
+        in->seek_flags = SEEK_HR;
+        in->seek_pts = next->seek_end - 1.0;
+    }
 
     MP_VERBOSE(in, "ranges joined!\n");
 
@@ -2616,6 +2623,7 @@ static void execute_seek(struct demux_internal *in)
     double pts = in->seek_pts;
     in->eof = false;
     in->seeking = false;
+    in->seeking_for_resume = false;
     in->seeking_in_progress = pts;
     in->demux_ts = MP_NOPTS_VALUE;
     in->low_level_seeks += 1;
@@ -4105,21 +4113,28 @@ static void execute_cache_seek(struct demux_internal *in,
     if (in->current_range != range) {
         switch_current_range(in, range);
 
-        in->seeking = true;
-        in->seek_flags = SEEK_HR;
-        in->seek_pts = range->seek_end - 1.0;
+        if (range->is_eof) {
+            in->seeking = false;
+            in->seeking_for_resume = false;
+            in->eof = true;
+        } else {
+            in->seeking = true;
+            in->seeking_for_resume = true;
+            in->seek_flags = SEEK_HR;
+            in->seek_pts = range->seek_end - 1.0;
 
-        // When new packets are being appended, they could overlap with the old
-        // range due to demuxer seek imprecisions, or because the queue contains
-        // packets past the seek target but before the next seek target. Don't
-        // append them twice, instead skip them until new packets are found.
-        for (int n = 0; n < in->num_streams; n++) {
-            struct demux_stream *ds = in->streams[n]->ds;
+            // When new packets are being appended, they could overlap with the old
+            // range due to demuxer seek imprecisions, or because the queue contains
+            // packets past the seek target but before the next seek target. Don't
+            // append them twice, instead skip them until new packets are found.
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *ds = in->streams[n]->ds;
 
-            ds->refreshing = ds->selected;
+                ds->refreshing = ds->selected;
+            }
+
+            MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
         }
-
-        MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
     }
 }
 
@@ -4207,6 +4222,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
         switch_to_fresh_cache_range(in);
 
         in->seeking = true;
+        in->seeking_for_resume = false;
         in->seek_flags = flags;
         in->seek_pts = seek_pts;
     }
@@ -5029,7 +5045,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
     ots->end = MP_ADD_PTS(ots->end, in->ts_offset);
     if (ots->reader != MP_NOPTS_VALUE && ots->reader <= ots->end)
         ots->duration = ots->end - ots->reader;
-    if (in->seeking || !any_packets)
+    if ((in->seeking && !in->seeking_for_resume) || !any_packets)
         ots->duration = 0;
     for (int n = 0; n < MPMIN(in->num_ranges, MAX_SEEK_RANGES); n++) {
         struct demux_cached_range *range = in->ranges[n];

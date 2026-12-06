@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -131,6 +131,63 @@ impl AbrController {
 struct ReadyChunk {
     epoch: u64,
     data: Bytes,
+    is_eof: bool,
+}
+
+type SegCacheKey = (String, Option<(u64, u64)>);
+
+struct SegLruCache {
+    order: VecDeque<SegCacheKey>,
+    map: HashMap<SegCacheKey, Bytes>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl SegLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn contains(&self, key: &SegCacheKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn get(&mut self, key: &SegCacheKey) -> Option<Bytes> {
+        let val = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(val)
+    }
+
+    fn insert(&mut self, key: SegCacheKey, data: Bytes) {
+        const MAX_SINGLE_SEG: usize = 8 * 1024 * 1024;
+        if data.is_empty() || data.len() > MAX_SINGLE_SEG || data.len() > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.map.insert(key.clone(), data.clone()) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.order.push_back(key);
+        while self.total_bytes > self.max_bytes {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(rem) = self.map.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(rem.len());
+            }
+        }
+    }
 }
 
 pub struct AbrStream {
@@ -141,6 +198,7 @@ pub struct AbrStream {
     active_variant: Arc<AtomicI32>,
     forced_variant: Arc<AtomicI32>,
     bytes_downloaded: Arc<AtomicU64>,
+    cache_hits: Arc<AtomicU64>,
     ewma_bps: Arc<AtomicU64>,
     retries: Arc<AtomicU32>,
     stall_recoveries: Arc<AtomicU32>,
@@ -356,7 +414,11 @@ fn pick_initial_variant(variants: &[VariantStream], mode: AbrMode) -> usize {
 }
 
 enum SegStreamOutcome {
-    Completed { bytes: usize, net_dur: Duration },
+    Completed {
+        bytes: usize,
+        net_dur: Duration,
+        cached_data: Option<Bytes>,
+    },
     SeekInterrupted,
     Cancelled,
     ChannelClosed,
@@ -405,6 +467,7 @@ async fn open_segment_response(
                 return Err(SegStreamOutcome::Completed {
                     bytes: resume_offset,
                     net_dur: Duration::ZERO,
+                    cached_data: None,
                 });
             }
             req = req.header(RANGE, format!("bytes={rs}-{e}"));
@@ -527,6 +590,9 @@ async fn stream_segment_progressive(
     let mut attempt = 0u32;
     let mut pending_open = initial_resp;
     let mut active_url = seg.url.clone();
+    let mut acc: Vec<Bytes> = Vec::new();
+    let mut acc_bytes = 0usize;
+    let mut acc_capped = false;
 
     loop {
         if global_cancel.is_cancelled() || cancel.is_cancelled() {
@@ -583,9 +649,23 @@ async fn stream_segment_progressive(
                     break;
                 }
                 Ok(Ok(None)) => {
+                    let cached_data = if !acc_capped && acc_bytes > 0 {
+                        if acc.len() == 1 {
+                            acc.pop()
+                        } else {
+                            let mut merged = Vec::with_capacity(acc_bytes);
+                            for part in acc.drain(..) {
+                                merged.extend_from_slice(&part);
+                            }
+                            Some(Bytes::from(merged))
+                        }
+                    } else {
+                        None
+                    };
                     return SegStreamOutcome::Completed {
                         bytes: bytes_sent,
                         net_dur,
+                        cached_data,
                     };
                 }
                 Ok(Ok(Some(chunk))) => {
@@ -605,13 +685,22 @@ async fn stream_segment_progressive(
                     let n = slice.len();
                     bytes_sent += n;
                     bytes_counter.fetch_add(n as u64, Ordering::Relaxed);
+                    if !acc_capped {
+                        if acc_bytes + n <= 8 * 1024 * 1024 {
+                            acc.push(slice.clone());
+                            acc_bytes += n;
+                        } else {
+                            acc_capped = true;
+                            acc.clear();
+                        }
+                    }
                     // Exclude downstream backpressure wait from net_dur so ABR never drops
                     // quality simply because the local demux/playback buffer is full.
                     let sent = tokio::select! {
                         _ = global_cancel.cancelled() => return SegStreamOutcome::Cancelled,
                         _ = cancel.cancelled() => return SegStreamOutcome::Cancelled,
                         _ = seek_notify.notified() => return SegStreamOutcome::SeekInterrupted,
-                        r = tx.send(Ok(ReadyChunk { epoch, data: slice })) => r,
+                        r = tx.send(Ok(ReadyChunk { epoch, data: slice, is_eof: false })) => r,
                     };
                     if sent.is_err() {
                         return SegStreamOutcome::ChannelClosed;
@@ -864,6 +953,7 @@ impl AbrStream {
         let active_variant = Arc::new(AtomicI32::new(initial_loaded_v as i32));
         let forced_variant = Arc::new(AtomicI32::new(initial_forced));
         let bytes_downloaded = Arc::new(AtomicU64::new(0));
+        let cache_hits = Arc::new(AtomicU64::new(0));
         let ewma_bps = Arc::new(AtomicU64::new(0));
         let seek_epoch = Arc::new(AtomicU64::new(0));
         let pending_seek: Arc<Mutex<Option<(u64, f64)>>> = Arc::new(Mutex::new(None));
@@ -876,6 +966,7 @@ impl AbrStream {
         let active_bg = Arc::clone(&active_variant);
         let forced_bg = Arc::clone(&forced_variant);
         let bytes_bg = Arc::clone(&bytes_downloaded);
+        let cache_hits_bg = Arc::clone(&cache_hits);
         let bps_bg = Arc::clone(&ewma_bps);
         let retries_bg = Arc::clone(&retries);
         let stall_bg = Arc::clone(&stall_recoveries);
@@ -891,6 +982,8 @@ impl AbrStream {
             let mut cur_v = initial_loaded_v;
             let num_variants = variants_bg.read().unwrap().len();
             let mut init_cache: Vec<Option<Bytes>> = vec![None; num_variants];
+            let mut seg_cache = SegLruCache::new(32 * 1024 * 1024);
+            let mut sent_eof_epoch: Option<u64> = None;
             let mut seg_idx = 0usize;
             let mut active_epoch = 0u64;
             let mut seg_cancel = tok_bg.child_token();
@@ -972,16 +1065,25 @@ impl AbrStream {
 
                 let cur_max_segs = variants_bg.read().unwrap()[cur_v].segments.len();
                 if seg_idx >= cur_max_segs {
-                    // Wait briefly at EOF in case the user seeks back into range.
+                    if sent_eof_epoch != Some(active_epoch) {
+                        let send_res = tokio::select! {
+                            _ = tok_bg.cancelled() => break,
+                            _ = seek_notify_bg.notified() => continue,
+                            r = tx.send(Ok(ReadyChunk {
+                                epoch: active_epoch,
+                                data: Bytes::new(),
+                                is_eof: true,
+                            })) => r,
+                        };
+                        if send_res.is_err() {
+                            break;
+                        }
+                        sent_eof_epoch = Some(active_epoch);
+                    }
+                    // Park cleanly at 0% CPU until the user seeks back into the playlist or closes.
                     tokio::select! {
                         _ = tok_bg.cancelled() => break,
                         _ = seek_notify_bg.notified() => continue,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            if epoch_bg.load(Ordering::Acquire) != active_epoch {
-                                continue;
-                            }
-                            break;
-                        }
                     }
                 }
 
@@ -1028,7 +1130,9 @@ impl AbrStream {
                         vg[cur_v].segments.get(next_idx).cloned()
                     };
                     if let Some(next_seg) = next_seg_opt {
-                        let already = inflight.iter().any(|(s, v, _)| *s == next_idx && *v == cur_v);
+                        let next_key = (next_seg.url.clone(), next_seg.byte_range);
+                        let already = inflight.iter().any(|(s, v, _)| *s == next_idx && *v == cur_v)
+                            || seg_cache.contains(&next_key);
                         if !already {
                             let c = client.clone();
                             let tok = seg_cancel.clone();
@@ -1082,6 +1186,62 @@ impl AbrStream {
                         v.init_byte_range,
                     )
                 };
+                let seg_key = (seg.url.clone(), seg.byte_range);
+
+                if let Some(cached_seg) = seg_cache.get(&seg_key) {
+                    if let Some((_, h)) = prefetched_item {
+                        h.abort();
+                    }
+                    if last_init_variant != Some(cur_v) {
+                        if let Some(ref init_u) = init_url_opt {
+                            let init_bytes = if let Some(cached) = init_cache[cur_v].clone() {
+                                Some(cached)
+                            } else if let Ok((ib, elapsed)) = fetch_url_bytes(
+                                &client,
+                                init_u,
+                                init_range_opt,
+                                &seg_cancel,
+                                stall_dur,
+                                &retries_bg,
+                                &stall_bg,
+                                refresher_clone.as_ref(),
+                                &refresh_bg,
+                            )
+                            .await
+                            {
+                                bytes_bg.fetch_add(ib.len() as u64, Ordering::Relaxed);
+                                ctrl.record_sample(ib.len(), elapsed);
+                                record_global_bandwidth(ib.len(), elapsed);
+                                init_cache[cur_v] = Some(ib.clone());
+                                Some(ib)
+                            } else {
+                                None
+                            };
+                            if let Some(ib) = init_bytes {
+                                let send_res = tokio::select! {
+                                    _ = tok_bg.cancelled() => Err(()),
+                                    _ = seek_notify_bg.notified() => continue,
+                                    r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: ib, is_eof: false })) => r.map_err(|_| ()),
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        last_init_variant = Some(cur_v);
+                    }
+                    cache_hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let send_res = tokio::select! {
+                        _ = tok_bg.cancelled() => Err(()),
+                        _ = seek_notify_bg.notified() => continue,
+                        r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: cached_seg, is_eof: false })) => r.map_err(|_| ()),
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                    seg_idx += 1;
+                    continue;
+                }
 
                 if let Some((seg_variant, mut handle)) = prefetched_item {
                     if last_init_variant != Some(seg_variant) {
@@ -1116,7 +1276,7 @@ impl AbrStream {
                                         handle.abort();
                                         continue;
                                     }
-                                    r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: ib })) => r.map_err(|_| ()),
+                                    r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: ib, is_eof: false })) => r.map_err(|_| ()),
                                 };
                                 if send_res.is_err() {
                                     break;
@@ -1141,10 +1301,11 @@ impl AbrStream {
                             ctrl.record_sample(seg_bytes.len(), elapsed);
                             record_global_bandwidth(seg_bytes.len(), elapsed);
                             bps_bg.store(ctrl.estimated_bps(), Ordering::Relaxed);
+                            seg_cache.insert(seg_key, seg_bytes.clone());
                             let send_res = tokio::select! {
                                 _ = tok_bg.cancelled() => Err(()),
                                 _ = seek_notify_bg.notified() => continue,
-                                r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: seg_bytes })) => r.map_err(|_| ()),
+                                r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: seg_bytes, is_eof: false })) => r.map_err(|_| ()),
                             };
                             if send_res.is_err() {
                                 break;
@@ -1176,7 +1337,7 @@ impl AbrStream {
                                 let send_res = tokio::select! {
                                     _ = tok_bg.cancelled() => Err(()),
                                     _ = seek_notify_bg.notified() => continue,
-                                    r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: cached })) => r.map_err(|_| ()),
+                                    r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: cached, is_eof: false })) => r.map_err(|_| ()),
                                 };
                                 if send_res.is_err() {
                                     break;
@@ -1245,7 +1406,7 @@ impl AbrStream {
                                             open_handle.abort();
                                             continue;
                                         }
-                                        r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: ib })) => r.map_err(|_| ()),
+                                        r = tx.send(Ok(ReadyChunk { epoch: active_epoch, data: ib, is_eof: false })) => r.map_err(|_| ()),
                                     };
                                     if send_res.is_err() {
                                         open_handle.abort();
@@ -1302,7 +1463,10 @@ impl AbrStream {
                     )
                     .await
                     {
-                        SegStreamOutcome::Completed { bytes, net_dur } => {
+                        SegStreamOutcome::Completed { bytes, net_dur, cached_data } => {
+                            if let Some(cd) = cached_data {
+                                seg_cache.insert(seg_key, cd);
+                            }
                             ctrl.record_sample(bytes, net_dur);
                             record_global_bandwidth(bytes, net_dur);
                             bps_bg.store(ctrl.estimated_bps(), Ordering::Relaxed);
@@ -1334,6 +1498,7 @@ impl AbrStream {
             active_variant,
             forced_variant,
             bytes_downloaded,
+            cache_hits,
             ewma_bps,
             retries,
             stall_recoveries,
@@ -1391,6 +1556,10 @@ impl AbrStream {
                 Some(Some(Ok(chunk))) => {
                     if chunk.epoch < cur_epoch {
                         continue;
+                    }
+                    if chunk.is_eof {
+                        self.eof.store(true, Ordering::Release);
+                        return Ok(0);
                     }
                     let n = chunk.data.len().min(out.len());
                     out[..n].copy_from_slice(&chunk.data[..n]);
@@ -1479,7 +1648,7 @@ impl AbrStream {
     pub fn stats(&self) -> StreamStats {
         StreamStats {
             bytes_downloaded: self.bytes_downloaded.load(Ordering::Relaxed),
-            cache_hits: 0,
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
             bandwidth_bps: self.ewma_bps.load(Ordering::Relaxed),
             active_requests: 0,
             retries: self.retries.load(Ordering::Relaxed),

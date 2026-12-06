@@ -263,12 +263,12 @@ impl SparseSpoolCache {
         cur_idx: u64,
         is_sequential: bool,
     ) -> Vec<(u64, Bytes)> {
+        let _ = is_sequential;
         let back_keep = (self.max_ram_bytes / (4 * self.chunk_size)).max(2) as u64;
         let min_keep = cur_idx.saturating_sub(back_keep);
         let should_spill = match self.disk_mode {
             DiskCacheMode::Off => false,
-            DiskCacheMode::Auto => is_sequential,
-            DiskCacheMode::On => true,
+            DiskCacheMode::Auto | DiskCacheMode::On => true,
         };
         let mut spilled = Vec::new();
 
