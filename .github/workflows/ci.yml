@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+      - 'mpv/DOCS/**'
+  pull_request:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+      - 'mpv/DOCS/**'
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Check mpv-wgpu minimal features
+        run: cargo check -p mpv-wgpu --no-default-features
+
+      - name: Run Rust workspace unit & integration tests
+        run: cargo test --workspace
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config meson ninja-build python3 patchelf \
+            libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libavdevice-dev \
+            libass-dev libluajit-5.1-dev libuchardet-dev liblcms2-dev \
+            libarchive-dev libbluray-dev libdvdnav-dev libdvdread-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
+            libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
+            librubberband-dev libcdio-paranoia-dev
+
+      - name: Configure & compile mpv + libmpv
+        run: |
+          meson setup mpv/build mpv \
+            --buildtype=release \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dtests=true \
+            -Dcplayer=true \
+            -Dlibmpv=true \
+            -Dlua=luajit \
+            -Dmanpage-build=disabled
+          meson compile -C mpv/build
+
+      - name: Run meson tests
+        run: meson test -C mpv/build --print-errorlogs
+
+      - name: Package & verify archive
+        run: |
+          bash scripts/package-libmpv.sh \
+            --platform linux \
+            --arch ${{ matrix.arch }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --with-cli
+          bash scripts/verify-archive.sh dist/libmpv-linux-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+          - arch: x86_64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: |
+          brew install -q pkgconf meson ninja ffmpeg libass luajit mujs \
+            little-cms2 uchardet libarchive libbluray libdvdnav rubberband zimg
+
+      - name: Configure & compile mpv + libmpv
+        run: |
+          PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig" \
+          meson setup mpv/build mpv \
+            --buildtype=release \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dtests=true \
+            -Dcplayer=true \
+            -Dlibmpv=true \
+            -Dlua=luajit \
+            -Djavascript=enabled \
+            -Dmanpage-build=disabled
+          meson compile -C mpv/build
+
+      - name: Run meson tests
+        run: meson test -C mpv/build --print-errorlogs
+
+      - name: Package & verify archive
+        run: |
+          bash scripts/package-libmpv.sh \
+            --platform macos \
+            --arch ${{ matrix.arch }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --with-cli
+          bash scripts/verify-archive.sh dist/libmpv-macos-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: windows-2025
+            msys: clang64
+            rust_target: x86_64-pc-windows-gnullvm
+          - arch: aarch64
+            os: windows-11-arm
+            msys: clangarm64
+            rust_target: aarch64-pc-windows-gnullvm
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msys }}
+          update: true
+          pacboy: >-
+            ca-certificates:p
+            cc:p
+            ffmpeg:p
+            libass:p
+            libarchive:p
+            libdvdnav:p
+            lcms2:p
+            lua51:p
+            meson:p
+            ninja:p
+            pkgconf:p
+            python:p
+            rubberband:p
+            rust:p
+            uchardet:p
+            zimg:p
+
+      - name: Configure & compile mpv + libmpv
+        run: |
+          meson setup mpv/build mpv \
+            --buildtype=release \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dtests=true \
+            -Dcplayer=true \
+            -Dlibmpv=true \
+            -Dlua=lua51 \
+            -Dmanpage-build=disabled
+          meson compile -C mpv/build
+
+      - name: Run meson tests
+        run: meson test -C mpv/build --print-errorlogs
+
+      - name: Package & verify archive
+        run: |
+          bash scripts/package-libmpv.sh \
+            --platform windows \
+            --arch ${{ matrix.arch }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --with-cli
+          bash scripts/verify-archive.sh dist/libmpv-windows-${{ matrix.arch }}.tar.gz config/expected-symbols.txt

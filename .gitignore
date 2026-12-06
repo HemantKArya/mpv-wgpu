@@ -1,0 +1,28 @@
+# Rust & build outputs
+/target/
+**/target/
+/dist/
+/.deps/
+/.deps-src/
+/third_party/
+
+# Meson & Windows/macOS/Android staging directories
+mpv/build/
+mpv/subprojects/*
+!mpv/subprojects/.gitignore
+mpv/mingw_prefix/
+mpv/mingw_build/
+mpv/artifact/
+mpv/artifact-libmpv/
+
+# Packaged archives
+*.tar.gz
+*.zip
+*.sha256
+
+# Editor & OS clutter
+.DS_Store
+__pycache__/
+*.pyc
+*.swp
+*.tmp

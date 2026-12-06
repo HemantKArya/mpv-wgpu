@@ -1,0 +1,212 @@
+name: Build iOS
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: false
+        default: 'dev'
+
+env:
+  IOS_DEPLOYMENT_TARGET: '15.0'
+  FFMPEG_VERSION: 7.1.1
+  FREETYPE_VERSION: 2.13.3
+  FRIBIDI_VERSION: 1.0.16
+  HARFBUZZ_VERSION: 10.4.0
+  LIBASS_VERSION: 0.17.3
+
+jobs:
+  build:
+    name: iOS (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ios
+            arch: arm64
+            sdk: iphoneos
+            subsystem: ios
+            cpu_family: aarch64
+            rust_target: aarch64-apple-ios
+            min_flag: -miphoneos-version-min=15.0
+            ff_arch: arm64
+          - platform: iossimulator
+            arch: arm64
+            sdk: iphonesimulator
+            subsystem: ios-simulator
+            cpu_family: aarch64
+            rust_target: aarch64-apple-ios-sim
+            min_flag: -mios-simulator-version-min=15.0
+            ff_arch: arm64
+          - platform: iossimulator
+            arch: x86_64
+            sdk: iphonesimulator
+            subsystem: ios-simulator
+            cpu_family: x86_64
+            rust_target: x86_64-apple-ios
+            min_flag: -mios-simulator-version-min=15.0
+            ff_arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - name: Install host build tools
+        run: brew install -q meson ninja pkgconf
+
+      - name: Cross-compile C dependencies (FFmpeg + libass stack)
+        run: |
+          set -euo pipefail
+          SDKROOT="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)"
+          CC="$(xcrun --sdk ${{ matrix.sdk }} -f clang)"
+          CXX="$(xcrun --sdk ${{ matrix.sdk }} -f clang++)"
+          AR="$(xcrun --sdk ${{ matrix.sdk }} -f ar)"
+          RANLIB="$(xcrun --sdk ${{ matrix.sdk }} -f ranlib)"
+          STRIP="$(xcrun --sdk ${{ matrix.sdk }} -f strip)"
+          PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
+          mkdir -p "$PREFIX" "$PWD/src-cache"
+          cd "$PWD/src-cache"
+
+          COMMON_FLAGS="-arch ${{ matrix.arch }} -isysroot $SDKROOT ${{ matrix.min_flag }} -O2"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          export IPHONEOS_DEPLOYMENT_TARGET="${{ env.IOS_DEPLOYMENT_TARGET }}"
+
+          cat > "$PREFIX/cross.meson" <<EOF
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = 'pkg-config'
+          [built-in options]
+          c_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
+          cpp_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
+          c_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
+          cpp_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
+          [host_machine]
+          system = 'darwin'
+          subsystem = '${{ matrix.subsystem }}'
+          cpu_family = '${{ matrix.cpu_family }}'
+          cpu = '${{ matrix.arch }}'
+          endian = 'little'
+          EOF
+
+          # freetype
+          curl -fsSLO "https://download.savannah.gnu.org/releases/freetype/freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
+          tar -xf "freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
+          meson setup "freetype-${{ env.FREETYPE_VERSION }}/build" "freetype-${{ env.FREETYPE_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dbrotli=disabled -Dbzip2=disabled -Dharfbuzz=disabled -Dpng=disabled -Dzlib=enabled
+          ninja -C "freetype-${{ env.FREETYPE_VERSION }}/build" install
+
+          # fribidi
+          curl -fsSLO "https://github.com/fribidi/fribidi/releases/download/v${{ env.FRIBIDI_VERSION }}/fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
+          tar -xf "fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
+          meson setup "fribidi-${{ env.FRIBIDI_VERSION }}/build" "fribidi-${{ env.FRIBIDI_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Ddocs=false -Dtests=false -Dbin=false
+          ninja -C "fribidi-${{ env.FRIBIDI_VERSION }}/build" install
+
+          # harfbuzz
+          curl -fsSLO "https://github.com/harfbuzz/harfbuzz/releases/download/${{ env.HARFBUZZ_VERSION }}/harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
+          tar -xf "harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
+          meson setup "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" "harfbuzz-${{ env.HARFBUZZ_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dtests=disabled -Ddocs=disabled -Dutilities=disabled
+          ninja -C "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" install
+
+          # libass
+          curl -fsSLO "https://github.com/libass/libass/releases/download/${{ env.LIBASS_VERSION }}/libass-${{ env.LIBASS_VERSION }}.tar.xz"
+          tar -xf "libass-${{ env.LIBASS_VERSION }}.tar.xz"
+          meson setup "libass-${{ env.LIBASS_VERSION }}/build" "libass-${{ env.LIBASS_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled -Dcoretext=enabled
+          ninja -C "libass-${{ env.LIBASS_VERSION }}/build" install
+
+          # ffmpeg (static, VideoToolbox enabled)
+          curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
+          tar -xf "ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
+          mkdir -p ffmpeg-build && cd ffmpeg-build
+          ../ffmpeg-${{ env.FFMPEG_VERSION }}/configure \
+            --prefix="$PREFIX" \
+            --enable-cross-compile \
+            --target-os=darwin \
+            --arch="${{ matrix.ff_arch }}" \
+            --cc="$CC $COMMON_FLAGS" \
+            --cxx="$CXX $COMMON_FLAGS" \
+            --ar="$AR" \
+            --ranlib="$RANLIB" \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-programs \
+            --enable-videotoolbox \
+            --enable-audiotoolbox \
+            --extra-cflags="$COMMON_FLAGS" \
+            --extra-ldflags="$COMMON_FLAGS"
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Build static libmpv.a for ${{ matrix.platform }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          SDKROOT="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)"
+          PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          export SDKROOT
+          export IPHONEOS_DEPLOYMENT_TARGET="${{ env.IOS_DEPLOYMENT_TARGET }}"
+
+          meson setup mpv/build mpv \
+            --cross-file "$PREFIX/cross.meson" \
+            --buildtype=release \
+            --default-library=static \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dcplayer=false \
+            -Dlibmpv=true \
+            -Daudiounit=enabled \
+            -Davfoundation=enabled \
+            -Dcocoa=disabled \
+            -Dswift-build=disabled \
+            -Dlua=disabled \
+            -Djavascript=disabled \
+            -Dmanpage-build=disabled \
+            -Dc_args="-I$PREFIX/include"
+          meson compile -C mpv/build
+
+      - name: Package & verify iOS SDK archive
+        run: |
+          PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
+          mkdir -p ios-bundle-libs
+          cp -p "$PREFIX/lib/"*.a ios-bundle-libs/
+          cp -p "target/${{ matrix.rust_target }}/release/libmpv_wgpu.a" ios-bundle-libs/
+          VER="${{ inputs.version || 'dev' }}"
+          bash scripts/package-libmpv.sh \
+            --platform ${{ matrix.platform }} \
+            --arch ${{ matrix.arch }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --version "$VER" \
+            --bundle-libs-dir ios-bundle-libs
+          bash scripts/verify-archive.sh "dist/libmpv-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/libmpv-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error

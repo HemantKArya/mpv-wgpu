@@ -1,0 +1,1167 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use reqwest::header::{ETAG, IF_RANGE, RANGE};
+use reqwest::{Client, Response, StatusCode};
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::cache::SparseSpoolCache;
+use crate::client::{build_http_client, shared_runtime, NetClientConfig};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamStats {
+    pub bytes_downloaded: u64,
+    pub cache_hits: u64,
+    pub bandwidth_bps: u64,
+    pub active_requests: u32,
+    pub retries: u32,
+    pub seeks: u32,
+    pub cached_ram_bytes: u64,
+    pub cached_disk_bytes: u64,
+    pub cached_range_start: u64,
+    pub cached_range_end: u64,
+    pub reconnects: u32,
+    pub stall_recoveries: u32,
+    pub url_refreshes: u32,
+    pub is_sequential_seekable: bool,
+}
+
+struct StreamInner {
+    url: RwLock<String>,
+    etag: RwLock<Option<String>>,
+    client: Client,
+    cfg: NetClientConfig,
+    chunk_size: usize,
+    total_size: Option<u64>,
+    seekable: bool,
+    is_sequential: bool,
+    mime_type: Option<String>,
+    read_pos: AtomicU64,
+    downloaded_end: AtomicU64,
+    verified_eof: AtomicBool,
+    bytes_downloaded: AtomicU64,
+    cache_hits: AtomicU64,
+    ewma_bps: AtomicU64,
+    active_requests: AtomicU32,
+    retries: AtomicU32,
+    reconnects: AtomicU32,
+    stall_recoveries: AtomicU32,
+    url_refreshes: AtomicU32,
+    seeks: AtomicU32,
+    closed: AtomicBool,
+    master_cancel: CancellationToken,
+    cache: Mutex<SparseSpoolCache>,
+    seq_tail: Mutex<(u64, Vec<u8>)>,
+    fatal_error: Mutex<Option<String>>,
+    chunk_notify: Notify,
+    prefetch_notify: Notify,
+}
+
+impl StreamInner {
+    fn is_cancelled(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.master_cancel.is_cancelled()
+    }
+
+    fn current_url(&self) -> String {
+        self.url.read().unwrap().clone()
+    }
+
+    fn current_etag(&self) -> Option<String> {
+        self.etag.read().unwrap().clone()
+    }
+
+    fn stall_duration(&self) -> Duration {
+        let s = if self.cfg.stall_timeout_secs > 0.1 {
+            self.cfg.stall_timeout_secs
+        } else {
+            8.0
+        };
+        Duration::from_secs_f64(s)
+    }
+
+    fn record_bandwidth(&self, bytes: usize, elapsed: Duration) {
+        if bytes < 4096 {
+            return;
+        }
+        let secs = elapsed.as_secs_f64().max(0.0005);
+        let sample_bps = ((bytes as f64) * 8.0 / secs) as u64;
+        let prev = self.ewma_bps.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample_bps
+        } else {
+            ((prev as f64) * 0.7 + (sample_bps as f64) * 0.3) as u64
+        };
+        self.ewma_bps.store(next, Ordering::Relaxed);
+    }
+
+    fn insert_chunk(&self, idx: u64, data: Bytes) {
+        let cur_idx = self.read_pos.load(Ordering::Acquire) / (self.chunk_size as u64);
+        let mut g = self.cache.lock().unwrap();
+        g.insert(idx, data, cur_idx, self.is_sequential);
+        drop(g);
+        self.chunk_notify.notify_waiters();
+    }
+
+    fn try_refresh_url(&self, status_code: u16) -> Option<String> {
+        let refresher = self.cfg.url_refresher.as_ref()?;
+        let cur = self.current_url();
+        let next = refresher(&cur, status_code)?;
+        if next.is_empty() {
+            return None;
+        }
+        *self.url.write().unwrap() = next.clone();
+        self.url_refreshes.fetch_add(1, Ordering::Relaxed);
+        Some(next)
+    }
+
+    fn append_sequential_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let csz = self.chunk_size;
+        let cur_idx = self.read_pos.load(Ordering::Acquire) / (csz as u64);
+        {
+            // Consistent lock ordering: seq_tail -> cache. Holding seq_tail across
+            // cache insertion prevents readers from seeing an empty gap when a
+            // completed block moves from seq_tail into cache.
+            let mut tail = self.seq_tail.lock().unwrap();
+            let mut src = bytes;
+            while !src.is_empty() {
+                let space = csz.saturating_sub(tail.1.len());
+                let take = src.len().min(space);
+                tail.1.extend_from_slice(&src[..take]);
+                src = &src[take..];
+                if tail.1.len() == csz {
+                    let idx = tail.0;
+                    let frozen = Bytes::from(std::mem::take(&mut tail.1));
+                    tail.0 += 1;
+                    tail.1.reserve(csz.min(1024 * 1024));
+                    let mut g = self.cache.lock().unwrap();
+                    g.insert(idx, frozen, cur_idx, self.is_sequential);
+                }
+            }
+            self.downloaded_end
+                .fetch_add(bytes.len() as u64, Ordering::Release);
+        }
+        self.chunk_notify.notify_waiters();
+    }
+
+    fn flush_sequential_tail(&self) {
+        let cur_idx = self.read_pos.load(Ordering::Acquire) / (self.chunk_size as u64);
+        {
+            let mut tail = self.seq_tail.lock().unwrap();
+            if !tail.1.is_empty() {
+                let idx = tail.0;
+                let frozen = Bytes::from(std::mem::take(&mut tail.1));
+                tail.0 += 1;
+                let mut g = self.cache.lock().unwrap();
+                g.insert(idx, frozen, cur_idx, self.is_sequential);
+            }
+        }
+        self.chunk_notify.notify_waiters();
+    }
+
+    fn read_seq_chunk_or_tail(&self, idx: u64) -> Option<Bytes> {
+        let cur_idx = self.read_pos.load(Ordering::Acquire) / (self.chunk_size as u64);
+        let tail = self.seq_tail.lock().unwrap();
+        if tail.0 == idx && !tail.1.is_empty() {
+            return Some(Bytes::copy_from_slice(&tail.1));
+        }
+        let mut g = self.cache.lock().unwrap();
+        g.get(idx, cur_idx, self.is_sequential)
+    }
+}
+
+/// High-throughput HTTP(S) stream using HTTP/2 multiplexing, parallel byte-range
+/// prefetching, speculative MP4/MKV tail-index prefetch, bounded sparse + disk-spill
+/// cache (even for 200 OK non-Range streams), stall watchdogs, transparent TCP reconnects,
+/// signed-URL refresh callbacks, and instant seek cancellation.
+pub struct FastHttpStream {
+    inner: Arc<StreamInner>,
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn is_url_expired_status(status: StatusCode) -> bool {
+    status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::GONE
+}
+
+async fn read_body_bounded(
+    mut resp: Response,
+    max_bytes: usize,
+    stall_dur: Duration,
+    master_cancel: &CancellationToken,
+    seek_tok: &CancellationToken,
+) -> Result<(Bytes, bool), (String, bool)> {
+    let cap = max_bytes.min(resp.content_length().unwrap_or(max_bytes as u64) as usize);
+    let mut out = Vec::with_capacity(cap);
+
+    loop {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let next = tokio::select! {
+            _ = master_cancel.cancelled() => return Err(("Cancelled".to_string(), false)),
+            _ = seek_tok.cancelled() => return Err(("Cancelled".to_string(), false)),
+            res = tokio::time::timeout(stall_dur, resp.chunk()) => res,
+        };
+        match next {
+            Err(_) => return Err((format!("Read stalled for {:?}", stall_dur), true)),
+            Ok(Err(e)) => {
+                let is_timeout = e.is_timeout();
+                return Err((format!("HTTP body read error: {e}"), is_timeout));
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => {
+                let take = chunk.len().min(max_bytes - out.len());
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((Bytes::from(out), false))
+}
+
+async fn fetch_range_with_retry(
+    inner: &Arc<StreamInner>,
+    chunk_idx: u64,
+    start: u64,
+    end: u64,
+    seek_tok: &CancellationToken,
+) -> Result<Bytes, String> {
+    inner.active_requests.fetch_add(1, Ordering::Relaxed);
+    let _guard = ActiveReqGuard(&inner.active_requests);
+
+    let max_attempts = 6u32;
+    let mut attempt = 0u32;
+    let mut refreshes_used = 0u32;
+    let range_hdr = format!("bytes={start}-{end}");
+    let expected_len = (end - start + 1) as usize;
+    let stall_dur = inner.stall_duration();
+
+    loop {
+        if inner.is_cancelled() || seek_tok.is_cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        attempt += 1;
+        let t0 = Instant::now();
+        let req_url = inner.current_url();
+
+        let mut req = inner.client.get(&req_url).header(RANGE, &range_hdr);
+        if let Some(etag) = inner.current_etag() {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&etag) {
+                req = req.header(IF_RANGE, val);
+            }
+        }
+
+        let resp_res = tokio::select! {
+            _ = inner.master_cancel.cancelled() => return Err("Cancelled".to_string()),
+            _ = seek_tok.cancelled() => return Err("Cancelled".to_string()),
+            res = tokio::time::timeout(stall_dur.max(Duration::from_secs(5)), req.send()) => res,
+        };
+
+        let transient_err = match resp_res {
+            Err(_) => {
+                inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                format!("HTTP headers stalled for {:?}", stall_dur)
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                if status == StatusCode::PARTIAL_CONTENT {
+                    match read_body_bounded(
+                        resp,
+                        expected_len,
+                        stall_dur,
+                        &inner.master_cancel,
+                        seek_tok,
+                    )
+                    .await
+                    {
+                        Ok((b, _)) => {
+                            if b.len() < expected_len && attempt < max_attempts {
+                                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                                format!(
+                                    "Truncated partial chunk ({}/{} bytes)",
+                                    b.len(),
+                                    expected_len
+                                )
+                            } else {
+                                let len = b.len() as u64;
+                                inner.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                                inner.record_bandwidth(b.len(), t0.elapsed());
+                                return Ok(b);
+                            }
+                        }
+                        Err((e, stalled)) => {
+                            if e == "Cancelled" {
+                                return Err(e);
+                            }
+                            if stalled {
+                                inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                            e
+                        }
+                    }
+                } else if status == StatusCode::OK {
+                    // OOM GUARD: Do NOT call resp.bytes() when a server ignores Range and
+                    // responds 200 OK with a multi-GB body.
+                    if start == 0 {
+                        match read_body_bounded(
+                            resp,
+                            expected_len,
+                            stall_dur,
+                            &inner.master_cancel,
+                            seek_tok,
+                        )
+                        .await
+                        {
+                            Ok((b, _)) if b.len() == expected_len => {
+                                inner.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                                inner.record_bandwidth(b.len(), t0.elapsed());
+                                return Ok(b);
+                            }
+                            Ok(_) => {
+                                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                                "Short 200 OK slice at start=0".to_string()
+                            }
+                            Err((e, stalled)) => {
+                                if e == "Cancelled" {
+                                    return Err(e);
+                                }
+                                if stalled {
+                                    inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                                }
+                                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                                e
+                            }
+                        }
+                    } else {
+                        drop(resp);
+                        inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                        "Server ignored Range request (returned 200 OK)".to_string()
+                    }
+                } else if is_url_expired_status(status) && refreshes_used < 2 {
+                    if inner.try_refresh_url(status.as_u16()).is_some() {
+                        refreshes_used += 1;
+                        continue;
+                    }
+                    return Err(format!("HTTP error {status} fetching {range_hdr}"));
+                } else if is_retryable_status(status) {
+                    format!("Transient HTTP status {status}")
+                } else {
+                    return Err(format!("HTTP error {status} fetching {range_hdr}"));
+                }
+            }
+            Ok(Err(e)) => {
+                if e.is_timeout() {
+                    inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                }
+                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                format!("HTTP request error: {e}")
+            }
+        };
+
+        if attempt >= max_attempts {
+            return Err(format!(
+                "Chunk {chunk_idx} ({range_hdr}) failed after {max_attempts} attempts: {transient_err}"
+            ));
+        }
+
+        inner.retries.fetch_add(1, Ordering::Relaxed);
+        let jitter_ms = ((chunk_idx.wrapping_mul(37) + u64::from(attempt) * 19) % 40) + 1;
+        let backoff_ms = ((80u64 << (attempt - 1)).min(1500)) + jitter_ms;
+        tokio::select! {
+            _ = inner.master_cancel.cancelled() => return Err("Cancelled".to_string()),
+            _ = seek_tok.cancelled() => return Err("Cancelled".to_string()),
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
+    }
+}
+
+struct ActiveReqGuard<'a>(&'a AtomicU32);
+impl Drop for ActiveReqGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn spawn_chunk_fetch(
+    inner: Arc<StreamInner>,
+    sem: Arc<Semaphore>,
+    idx: u64,
+    epoch: u64,
+    tok: CancellationToken,
+) {
+    let chunk_sz = inner.chunk_size as u64;
+    let total = match inner.total_size {
+        Some(t) if t > 0 => t,
+        _ => return,
+    };
+    let start = idx * chunk_sz;
+    if start >= total {
+        return;
+    }
+    let end = (start + chunk_sz - 1).min(total - 1);
+
+    shared_runtime().spawn(async move {
+        let permit = tokio::select! {
+            _ = inner.master_cancel.cancelled() => None,
+            _ = tok.cancelled() => None,
+            p = sem.acquire_owned() => p.ok(),
+        };
+        let Some(_permit) = permit else {
+            let mut g = inner.cache.lock().unwrap();
+            g.in_flight.remove(&idx);
+            inner.chunk_notify.notify_waiters();
+            return;
+        };
+
+        match fetch_range_with_retry(&inner, idx, start, end, &tok).await {
+            Ok(data) => {
+                inner.insert_chunk(idx, data);
+            }
+            Err(err) => {
+                let mut g = inner.cache.lock().unwrap();
+                g.in_flight.remove(&idx);
+                let same_epoch = g.epoch == epoch;
+                drop(g);
+                if !inner.is_cancelled() && !tok.is_cancelled() && same_epoch {
+                    let mut fe = inner.fatal_error.lock().unwrap();
+                    if fe.is_none() {
+                        *fe = Some(err);
+                    }
+                }
+                inner.chunk_notify.notify_waiters();
+            }
+        }
+    });
+}
+
+fn run_prefetch_coordinator(inner: Arc<StreamInner>) {
+    let conc = inner.cfg.concurrency.clamp(1, 16);
+    let sem = Arc::new(Semaphore::new(conc));
+    let lookahead = (conc * 2).max(4).min(
+        (inner.cfg.max_cache_bytes / inner.chunk_size.max(1))
+            .saturating_sub(1)
+            .max(2),
+    ) as u64;
+
+    // Speculative MP4 moov / MKV Cues tail prefetch right on open
+    if inner.cfg.prefetch_tail {
+        if let Some(total) = inner.total_size {
+            let csz = inner.chunk_size as u64;
+            if total > csz * 2 {
+                let last_idx = (total - 1) / csz;
+                let (epoch, tok) = {
+                    let mut g = inner.cache.lock().unwrap();
+                    g.in_flight.insert(last_idx);
+                    (g.epoch, g.seek_cancel.clone())
+                };
+                spawn_chunk_fetch(Arc::clone(&inner), Arc::clone(&sem), last_idx, epoch, tok);
+            }
+        }
+    }
+
+    shared_runtime().spawn(async move {
+        let Some(total) = inner.total_size else {
+            return;
+        };
+        let csz = inner.chunk_size as u64;
+        let max_chunks = total.div_ceil(csz);
+
+        loop {
+            if inner.is_cancelled() {
+                break;
+            }
+
+            let cur_idx = inner.read_pos.load(Ordering::Acquire) / csz;
+            let mut to_fetch = Vec::new();
+            let (epoch, tok) = {
+                let mut g = inner.cache.lock().unwrap();
+                for offset in 0..=lookahead {
+                    let idx = cur_idx + offset;
+                    if idx >= max_chunks {
+                        break;
+                    }
+                    if !g.contains(idx) && !g.in_flight.contains(&idx) {
+                        g.in_flight.insert(idx);
+                        to_fetch.push(idx);
+                    }
+                }
+                (g.epoch, g.seek_cancel.clone())
+            };
+
+            for idx in to_fetch {
+                spawn_chunk_fetch(
+                    Arc::clone(&inner),
+                    Arc::clone(&sem),
+                    idx,
+                    epoch,
+                    tok.clone(),
+                );
+            }
+
+            tokio::select! {
+                _ = inner.master_cancel.cancelled() => break,
+                _ = inner.prefetch_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    });
+}
+
+fn run_sequential_pump(inner: Arc<StreamInner>, mut resp: Response) {
+    shared_runtime().spawn(async move {
+        let _guard = ActiveReqGuard(&inner.active_requests);
+        let stall_dur = inner.stall_duration();
+        let mut reconnect_attempts = 0u32;
+        let max_reconnects = 8u32;
+        let mut refreshes_used = 0u32;
+        let mut skip_prefix: u64 = 0;
+
+        loop {
+            if inner.is_cancelled() {
+                break;
+            }
+
+            let next = tokio::select! {
+                _ = inner.master_cancel.cancelled() => break,
+                res = tokio::time::timeout(stall_dur, resp.chunk()) => res,
+            };
+
+            let disconnect_reason = match next {
+                Ok(Ok(Some(chunk))) => {
+                    reconnect_attempts = 0;
+                    if skip_prefix > 0 {
+                        let skip = (chunk.len() as u64).min(skip_prefix) as usize;
+                        skip_prefix -= skip as u64;
+                        if skip < chunk.len() {
+                            let rem = &chunk[skip..];
+                            inner
+                                .bytes_downloaded
+                                .fetch_add(rem.len() as u64, Ordering::Relaxed);
+                            inner.append_sequential_bytes(rem);
+                        }
+                    } else {
+                        inner
+                            .bytes_downloaded
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        inner.append_sequential_bytes(&chunk);
+                    }
+                    continue;
+                }
+                Ok(Ok(None)) => {
+                    let dl = inner.downloaded_end.load(Ordering::Acquire);
+                    match inner.total_size {
+                        Some(tot) if dl < tot => {
+                            format!("Premature EOF from server ({dl}/{tot} bytes)")
+                        }
+                        _ => {
+                            inner.flush_sequential_tail();
+                            inner.verified_eof.store(true, Ordering::Release);
+                            inner.chunk_notify.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if e.is_timeout() {
+                        inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                    }
+                    format!("Stream read error: {e}")
+                }
+                Err(_) => {
+                    inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                    format!("Sequential stream stalled for {:?}", stall_dur)
+                }
+            };
+
+            // Auto-reconnect from downloaded_end without emitting false EOF!
+            reconnect_attempts += 1;
+            if reconnect_attempts > max_reconnects {
+                *inner.fatal_error.lock().unwrap() = Some(format!(
+                    "{disconnect_reason} (gave up after {max_reconnects} reconnects)"
+                ));
+                inner.chunk_notify.notify_waiters();
+                break;
+            }
+
+            inner.reconnects.fetch_add(1, Ordering::Relaxed);
+            inner.retries.fetch_add(1, Ordering::Relaxed);
+            let backoff_ms = (100u64 << (reconnect_attempts - 1).min(4)).min(1500);
+            tokio::select! {
+                _ = inner.master_cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
+
+            let resume_at = inner.downloaded_end.load(Ordering::Acquire);
+            let req_url = inner.current_url();
+            let mut req = inner.client.get(&req_url);
+            if resume_at > 0 {
+                req = req.header(RANGE, format!("bytes={resume_at}-"));
+                if let Some(etag) = inner.current_etag() {
+                    if let Ok(val) = reqwest::header::HeaderValue::from_str(&etag) {
+                        req = req.header(IF_RANGE, val);
+                    }
+                }
+            }
+
+            let re_res = tokio::select! {
+                _ = inner.master_cancel.cancelled() => break,
+                r = req.send() => r,
+            };
+
+            match re_res {
+                Ok(new_resp) => {
+                    let st = new_resp.status();
+                    if st == StatusCode::PARTIAL_CONTENT {
+                        skip_prefix = 0;
+                        resp = new_resp;
+                    } else if st == StatusCode::OK {
+                        if resume_at <= 32 * 1024 * 1024 {
+                            skip_prefix = resume_at;
+                            resp = new_resp;
+                        } else {
+                            *inner.fatal_error.lock().unwrap() =
+                                Some("Server refused Range on reconnect past 32 MiB".to_string());
+                            inner.chunk_notify.notify_waiters();
+                            break;
+                        }
+                    } else if is_url_expired_status(st) && refreshes_used < 2 {
+                        if inner.try_refresh_url(st.as_u16()).is_some() {
+                            refreshes_used += 1;
+                            reconnect_attempts = reconnect_attempts.saturating_sub(1);
+                            continue;
+                        }
+                        *inner.fatal_error.lock().unwrap() =
+                            Some(format!("HTTP {st} on sequential reconnect"));
+                        inner.chunk_notify.notify_waiters();
+                        break;
+                    } else if !is_retryable_status(st) {
+                        *inner.fatal_error.lock().unwrap() =
+                            Some(format!("HTTP {st} on sequential reconnect"));
+                        inner.chunk_notify.notify_waiters();
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Loop to retry reconnect
+                }
+            }
+        }
+    });
+}
+
+impl FastHttpStream {
+    pub fn open(url: &str, cfg: NetClientConfig) -> Result<Self, String> {
+        let client = build_http_client(&cfg)?;
+        let chunk_size = cfg.chunk_size.clamp(16 * 1024, 8 * 1024 * 1024);
+        let cancel = CancellationToken::new();
+        let mut active_url = url.to_string();
+
+        let (mut resp, first_chunk_elapsed) = shared_runtime().block_on(async {
+            let t0 = Instant::now();
+            let range_end = chunk_size.saturating_sub(1);
+            let r = client
+                .get(&active_url)
+                .header(RANGE, format!("bytes=0-{range_end}"))
+                .send()
+                .await
+                .map_err(|e| format!("HTTP GET {active_url} failed: {e}"))?;
+            Ok::<_, String>((r, t0))
+        })?;
+
+        if is_url_expired_status(resp.status()) {
+            if let Some(ref refresher) = cfg.url_refresher {
+                if let Some(fresh) = refresher(&active_url, resp.status().as_u16()) {
+                    if !fresh.is_empty() {
+                        active_url = fresh;
+                        resp = shared_runtime().block_on(async {
+                            let range_end = chunk_size.saturating_sub(1);
+                            client
+                                .get(&active_url)
+                                .header(RANGE, format!("bytes=0-{range_end}"))
+                                .send()
+                                .await
+                                .map_err(|e| format!("HTTP GET {active_url} failed: {e}"))
+                        })?;
+                    }
+                }
+            }
+        }
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP error status {status} opening {active_url}"));
+        }
+
+        let mime_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+
+        let total_from_range = if status == StatusCode::PARTIAL_CONTENT {
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            None
+        };
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        let seek_cancel = cancel.child_token();
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            if let Some(total) = total_from_range {
+                let stall_dur = Duration::from_secs_f64(
+                    if cfg.stall_timeout_secs > 0.1 {
+                        cfg.stall_timeout_secs
+                    } else {
+                        8.0
+                    },
+                );
+                let first_bytes = shared_runtime()
+                    .block_on(read_body_bounded(
+                        resp,
+                        chunk_size,
+                        stall_dur,
+                        &cancel,
+                        &seek_cancel,
+                    ))
+                    .map(|(b, _)| b)
+                    .map_err(|(e, _)| format!("Failed reading initial HTTP range chunk: {e}"))?;
+                let first_len = first_bytes.len();
+
+                let mut cache = SparseSpoolCache::new(
+                    cfg.max_cache_bytes,
+                    chunk_size,
+                    cfg.disk_cache_mode,
+                    cfg.disk_cache_dir.clone(),
+                    cfg.max_disk_cache_bytes,
+                    seek_cancel,
+                );
+                cache.insert_initial(0u64, first_bytes);
+
+                let inner = Arc::new(StreamInner {
+                    url: RwLock::new(active_url),
+                    etag: RwLock::new(etag),
+                    client,
+                    cfg,
+                    chunk_size,
+                    total_size: Some(total),
+                    seekable: true,
+                    is_sequential: false,
+                    mime_type,
+                    read_pos: AtomicU64::new(0),
+                    downloaded_end: AtomicU64::new(total),
+                    verified_eof: AtomicBool::new(true),
+                    bytes_downloaded: AtomicU64::new(first_len as u64),
+                    cache_hits: AtomicU64::new(0),
+                    ewma_bps: AtomicU64::new(0),
+                    active_requests: AtomicU32::new(0),
+                    retries: AtomicU32::new(0),
+                    reconnects: AtomicU32::new(0),
+                    stall_recoveries: AtomicU32::new(0),
+                    url_refreshes: AtomicU32::new(0),
+                    seeks: AtomicU32::new(0),
+                    closed: AtomicBool::new(false),
+                    master_cancel: cancel,
+                    cache: Mutex::new(cache),
+                    seq_tail: Mutex::new((0, Vec::new())),
+                    fatal_error: Mutex::new(None),
+                    chunk_notify: Notify::new(),
+                    prefetch_notify: Notify::new(),
+                });
+                inner.record_bandwidth(first_len, first_chunk_elapsed.elapsed());
+                run_prefetch_coordinator(Arc::clone(&inner));
+                return Ok(Self { inner });
+            }
+        }
+
+        // Progressive / unseekable stream (200 OK or unknown Content-Range total):
+        // Uses unified SparseSpoolCache (with DiskCacheMode::Auto spilling) so ALL
+        // previously downloaded bytes remain locally seekable via `seek()`!
+        let cache = SparseSpoolCache::new(
+            cfg.max_cache_bytes,
+            chunk_size,
+            cfg.disk_cache_mode,
+            cfg.disk_cache_dir.clone(),
+            cfg.max_disk_cache_bytes,
+            seek_cancel,
+        );
+
+        let inner = Arc::new(StreamInner {
+            url: RwLock::new(active_url),
+            etag: RwLock::new(etag),
+            client,
+            cfg,
+            chunk_size,
+            total_size: content_length,
+            seekable: false,
+            is_sequential: true,
+            mime_type,
+            read_pos: AtomicU64::new(0),
+            downloaded_end: AtomicU64::new(0),
+            verified_eof: AtomicBool::new(false),
+            bytes_downloaded: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            ewma_bps: AtomicU64::new(0),
+            active_requests: AtomicU32::new(1),
+            retries: AtomicU32::new(0),
+            reconnects: AtomicU32::new(0),
+            stall_recoveries: AtomicU32::new(0),
+            url_refreshes: AtomicU32::new(0),
+            seeks: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            master_cancel: cancel,
+            cache: Mutex::new(cache),
+            seq_tail: Mutex::new((0, Vec::new())),
+            fatal_error: Mutex::new(None),
+            chunk_notify: Notify::new(),
+            prefetch_notify: Notify::new(),
+        });
+
+        run_sequential_pump(Arc::clone(&inner), resp);
+        Ok(Self { inner })
+    }
+
+    pub fn read(&self, out: &mut [u8]) -> Result<usize, String> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.inner.is_sequential {
+            self.read_sequential(out)
+        } else {
+            self.read_range(out)
+        }
+    }
+
+    fn read_sequential(&self, out: &mut [u8]) -> Result<usize, String> {
+        let inner = &self.inner;
+        let csz = inner.chunk_size as u64;
+        let mut total_copied = 0usize;
+
+        while total_copied < out.len() {
+            if inner.is_cancelled() {
+                return if total_copied > 0 {
+                    Ok(total_copied)
+                } else {
+                    Err("Cancelled".to_string())
+                };
+            }
+            let pos = inner.read_pos.load(Ordering::Acquire);
+            let dl_end = inner.downloaded_end.load(Ordering::Acquire);
+            let is_eof = inner.verified_eof.load(Ordering::Acquire);
+
+            if pos >= dl_end {
+                if total_copied > 0 {
+                    break;
+                }
+                if let Some(err) = inner.fatal_error.lock().unwrap().take() {
+                    return Err(err);
+                }
+                if is_eof {
+                    return Ok(0);
+                }
+                shared_runtime().block_on(async {
+                    let notified = inner.chunk_notify.notified();
+                    if inner.downloaded_end.load(Ordering::Acquire) > pos
+                        || inner.verified_eof.load(Ordering::Acquire)
+                        || inner.is_cancelled()
+                        || inner.fatal_error.lock().unwrap().is_some()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = inner.master_cancel.cancelled() => {},
+                        _ = notified => {},
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                    }
+                });
+                continue;
+            }
+
+            let idx = pos / csz;
+            let off = (pos % csz) as usize;
+
+            if let Some(chunk) = inner.read_seq_chunk_or_tail(idx) {
+                if off < chunk.len() {
+                    inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    let avail = chunk.len() - off;
+                    let n = avail.min(out.len() - total_copied);
+                    out[total_copied..total_copied + n].copy_from_slice(&chunk[off..off + n]);
+                    total_copied += n;
+                    inner.read_pos.fetch_add(n as u64, Ordering::Release);
+                    continue;
+                }
+            }
+
+            // Byte exists logically (dl_end > pos) but was evicted with DiskCacheMode::Off
+            return Err(format!(
+                "Sequential cache evicted byte offset {pos} (enable disk cache to seek further back)"
+            ));
+        }
+
+        Ok(total_copied)
+    }
+
+    fn read_range(&self, out: &mut [u8]) -> Result<usize, String> {
+        let inner = &self.inner;
+        let total = inner.total_size.unwrap_or(0);
+        let csz = inner.chunk_size as u64;
+        let mut total_copied = 0usize;
+
+        while total_copied < out.len() {
+            if inner.is_cancelled() {
+                return if total_copied > 0 {
+                    Ok(total_copied)
+                } else {
+                    Err("Cancelled".to_string())
+                };
+            }
+            let pos = inner.read_pos.load(Ordering::Acquire);
+            if pos >= total {
+                break;
+            }
+            let idx = pos / csz;
+            let off = (pos % csz) as usize;
+
+            let maybe_chunk = {
+                let mut g = inner.cache.lock().unwrap();
+                g.get(idx, idx, false)
+            };
+
+            if let Some(chunk) = maybe_chunk {
+                inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                if off < chunk.len() {
+                    let avail = chunk.len() - off;
+                    let n = avail.min(out.len() - total_copied);
+                    out[total_copied..total_copied + n].copy_from_slice(&chunk[off..off + n]);
+                    total_copied += n;
+                    inner.read_pos.fetch_add(n as u64, Ordering::Release);
+                    inner.prefetch_notify.notify_one();
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if total_copied > 0 {
+                inner.prefetch_notify.notify_one();
+                break;
+            }
+
+            if let Some(err) = inner.fatal_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            {
+                let mut g = inner.cache.lock().unwrap();
+                if !g.contains(idx) && !g.in_flight.contains(&idx) {
+                    g.in_flight.insert(idx);
+                    let epoch = g.epoch;
+                    let tok = g.seek_cancel.clone();
+                    drop(g);
+                    let start = idx * csz;
+                    let end = (start + csz - 1).min(total - 1);
+                    let inner_c = Arc::clone(inner);
+                    shared_runtime().spawn(async move {
+                        match fetch_range_with_retry(&inner_c, idx, start, end, &tok).await {
+                            Ok(b) => inner_c.insert_chunk(idx, b),
+                            Err(e) => {
+                                let mut cg = inner_c.cache.lock().unwrap();
+                                cg.in_flight.remove(&idx);
+                                if cg.epoch == epoch && !inner_c.is_cancelled() && !tok.is_cancelled() {
+                                    *inner_c.fatal_error.lock().unwrap() = Some(e);
+                                }
+                                drop(cg);
+                                inner_c.chunk_notify.notify_waiters();
+                            }
+                        }
+                    });
+                }
+            }
+            inner.prefetch_notify.notify_one();
+
+            shared_runtime().block_on(async {
+                let notified = inner.chunk_notify.notified();
+                {
+                    let g = inner.cache.lock().unwrap();
+                    if g.contains(idx)
+                        || inner.is_cancelled()
+                        || inner.fatal_error.lock().unwrap().is_some()
+                    {
+                        return;
+                    }
+                }
+                tokio::select! {
+                    _ = inner.master_cancel.cancelled() => {},
+                    _ = notified => {},
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                }
+            });
+        }
+
+        Ok(total_copied)
+    }
+
+    pub fn seek(&self, pos: u64) -> Result<u64, String> {
+        let inner = &self.inner;
+        if inner.is_sequential {
+            let (cstart, cend) = self.cached_range();
+            let dl_end = inner.downloaded_end.load(Ordering::Acquire);
+            let upper = cend.max(dl_end);
+            if pos >= cstart && pos <= upper {
+                let target_idx = pos / (inner.chunk_size as u64);
+                let in_cache = {
+                    let tail = inner.seq_tail.lock().unwrap();
+                    tail.0 == target_idx || inner.cache.lock().unwrap().contains(target_idx)
+                };
+                if in_cache || pos == dl_end {
+                    inner.seeks.fetch_add(1, Ordering::Relaxed);
+                    inner.read_pos.store(pos, Ordering::Release);
+                    *inner.fatal_error.lock().unwrap() = None;
+                    return Ok(pos);
+                }
+            }
+            return Err(format!(
+                "Sequential stream cannot seek outside cached range [{cstart}, {upper}] (requested {pos})"
+            ));
+        }
+
+        if !inner.seekable {
+            return Err("Stream does not support seeking".to_string());
+        }
+        let total = inner.total_size.unwrap_or(0);
+        let clamped = pos.min(total);
+        let csz = inner.chunk_size as u64;
+        let target_idx = clamped / csz;
+
+        inner.seeks.fetch_add(1, Ordering::Relaxed);
+        inner.read_pos.store(clamped, Ordering::Release);
+
+        let mut g = inner.cache.lock().unwrap();
+        let need_cancel_inflight = !g.contains(target_idx) && !g.in_flight.contains(&target_idx);
+        if need_cancel_inflight {
+            g.seek_cancel.cancel();
+            g.seek_cancel = inner.master_cancel.child_token();
+            g.epoch = g.epoch.wrapping_add(1);
+            g.in_flight.clear();
+        }
+        drop(g);
+        *inner.fatal_error.lock().unwrap() = None;
+        inner.prefetch_notify.notify_one();
+        Ok(clamped)
+    }
+
+    pub fn update_url(&self, new_url: &str) {
+        if new_url.is_empty() {
+            return;
+        }
+        *self.inner.url.write().unwrap() = new_url.to_string();
+        self.inner.url_refreshes.fetch_add(1, Ordering::Relaxed);
+        *self.inner.fatal_error.lock().unwrap() = None;
+        self.inner.chunk_notify.notify_waiters();
+        self.inner.prefetch_notify.notify_one();
+    }
+
+    pub fn cached_range(&self) -> (u64, u64) {
+        let g = self.inner.cache.lock().unwrap();
+        let (start, mut end) = g.cached_byte_range(self.inner.total_size);
+        drop(g);
+        if self.inner.is_sequential {
+            let dl_end = self.inner.downloaded_end.load(Ordering::Acquire);
+            if dl_end > end {
+                end = dl_end;
+            }
+        }
+        (start, end)
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.inner.total_size
+    }
+
+    pub fn is_seekable(&self) -> bool {
+        self.inner.seekable
+    }
+
+    pub fn is_sequential_seekable(&self) -> bool {
+        self.inner.is_sequential
+    }
+
+    pub fn mime_type(&self) -> Option<&str> {
+        self.inner.mime_type.as_deref()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.master_cancel.cancel();
+        self.inner.chunk_notify.notify_waiters();
+        self.inner.prefetch_notify.notify_waiters();
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        let g = self.inner.cache.lock().unwrap();
+        let ram_bytes = g.ram_bytes();
+        let disk_bytes = g.disk_bytes();
+        let (rstart, mut rend) = g.cached_byte_range(self.inner.total_size);
+        drop(g);
+        if self.inner.is_sequential {
+            rend = rend.max(self.inner.downloaded_end.load(Ordering::Acquire));
+        }
+
+        StreamStats {
+            bytes_downloaded: self.inner.bytes_downloaded.load(Ordering::Relaxed),
+            cache_hits: self.inner.cache_hits.load(Ordering::Relaxed),
+            bandwidth_bps: self.inner.ewma_bps.load(Ordering::Relaxed),
+            active_requests: self.inner.active_requests.load(Ordering::Relaxed),
+            retries: self.inner.retries.load(Ordering::Relaxed),
+            seeks: self.inner.seeks.load(Ordering::Relaxed),
+            cached_ram_bytes: ram_bytes,
+            cached_disk_bytes: disk_bytes,
+            cached_range_start: rstart,
+            cached_range_end: rend,
+            reconnects: self.inner.reconnects.load(Ordering::Relaxed),
+            stall_recoveries: self.inner.stall_recoveries.load(Ordering::Relaxed),
+            url_refreshes: self.inner.url_refreshes.load(Ordering::Relaxed),
+            is_sequential_seekable: self.inner.is_sequential,
+        }
+    }
+}
+
+impl Drop for FastHttpStream {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

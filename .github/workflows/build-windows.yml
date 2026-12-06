@@ -1,0 +1,116 @@
+name: Build Windows
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: false
+        default: 'dev'
+
+jobs:
+  build:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: windows-2025
+            msys: clang64
+            rust_target: x86_64-pc-windows-gnullvm
+            dlltool_arch: i386:x86-64
+          - arch: aarch64
+            os: windows-11-arm
+            msys: clangarm64
+            rust_target: aarch64-pc-windows-gnullvm
+            dlltool_arch: arm64
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msys }}
+          update: true
+          pacboy: >-
+            ca-certificates:p
+            cc:p
+            ffmpeg:p
+            libass:p
+            libarchive:p
+            libdvdnav:p
+            lcms2:p
+            lua51:p
+            meson:p
+            ninja:p
+            pkgconf:p
+            python:p
+            rubberband:p
+            rust:p
+            uchardet:p
+            zimg:p
+            zip:p
+
+      - name: Configure & compile mpv + libmpv
+        run: |
+          meson setup mpv/build mpv \
+            --buildtype=release \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dtests=true \
+            -Dcplayer=true \
+            -Dlibmpv=true \
+            -Dlua=lua51 \
+            -Dmanpage-build=disabled
+          meson compile -C mpv/build
+          meson test -C mpv/build --print-errorlogs
+
+      - name: Collect runtime DLLs & generate MSVC import library
+        run: |
+          mkdir -p bundle-dlls
+          python3 - <<'PY'
+          import os, shutil, subprocess
+          prefix = os.environ.get("MINGW_PREFIX", "/clang64")
+          out = subprocess.check_output(["ldd", "mpv/build/libmpv-2.dll"], text=True)
+          for line in out.splitlines():
+              parts = line.split("=>")
+              if len(parts) < 2:
+                  continue
+              path = parts[1].strip().split(" (")[0].strip()
+              if path.lower().startswith(prefix.lower()):
+                  shutil.copy2(path, "bundle-dlls/")
+          PY
+          if [ -f mpv/libmpv/mpv.def ]; then
+            cp mpv/libmpv/mpv.def mpv/build/mpv.def
+            llvm-dlltool -m "${{ matrix.dlltool_arch }}" -d mpv/libmpv/mpv.def -l mpv/build/mpv.lib || true
+          fi
+
+      - name: Package & verify archives
+        run: |
+          VER="${{ inputs.version || 'dev' }}"
+          bash scripts/package-libmpv.sh \
+            --platform windows \
+            --arch ${{ matrix.arch }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --version "$VER" \
+            --bundle-libs-dir bundle-dlls \
+            --with-cli
+          bash scripts/verify-archive.sh dist/libmpv-windows-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: |
+            dist/libmpv-windows-${{ matrix.arch }}.tar.gz
+            dist/mpv-windows-${{ matrix.arch }}.*
+          if-no-files-found: error

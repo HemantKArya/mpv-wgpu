@@ -1,0 +1,14 @@
+[package]
+name = "mpv-ipc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Async multi-client Tokio JSON IPC server with bounded backpressure for mpv"
+
+[lib]
+name = "mpv_ipc"
+crate-type = ["rlib"]
+
+[dependencies]
+log = "0.4"
+tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }

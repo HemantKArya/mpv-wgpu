@@ -1,0 +1,233 @@
+name: Build Android
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: false
+        default: 'dev'
+
+env:
+  NDK_VERSION: r27c
+  API_LEVEL: 24
+  FFMPEG_VERSION: 7.1.1
+  FREETYPE_VERSION: 2.13.3
+  FRIBIDI_VERSION: 1.0.16
+  HARFBUZZ_VERSION: 10.4.0
+  LIBASS_VERSION: 0.17.3
+
+jobs:
+  build:
+    name: Android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            arch: aarch64
+            cpu_family: aarch64
+            clang_triple: aarch64-linux-android
+            rust_target: aarch64-linux-android
+            cargo_env: AARCH64_LINUX_ANDROID
+          - abi: armeabi-v7a
+            arch: arm
+            cpu_family: arm
+            clang_triple: armv7a-linux-androideabi
+            rust_target: armv7-linux-androideabi
+            cargo_env: ARMV7_LINUX_ANDROIDEABI
+          - abi: x86_64
+            arch: x86_64
+            cpu_family: x86_64
+            clang_triple: x86_64-linux-android
+            rust_target: x86_64-linux-android
+            cargo_env: X86_64_LINUX_ANDROID
+          - abi: x86
+            arch: i686
+            cpu_family: x86
+            clang_triple: i686-linux-android
+            rust_target: i686-linux-android
+            cargo_env: I686_LINUX_ANDROID
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ matrix.abi }}
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake cmake libtool make meson ninja-build \
+            nasm pkg-config python3 wget xz-utils unzip
+
+      - name: Setup Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Cross-compile C dependencies (FFmpeg + libass stack)
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+          TC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+          PREFIX="$PWD/android-prefix/${{ matrix.abi }}"
+          mkdir -p "$PREFIX" "$PWD/src-cache"
+          cd "$PWD/src-cache"
+
+          export CC="$TC/${{ matrix.clang_triple }}${{ env.API_LEVEL }}-clang"
+          export CXX="$TC/${{ matrix.clang_triple }}${{ env.API_LEVEL }}-clang++"
+          export AR="$TC/llvm-ar"
+          export RANLIB="$TC/llvm-ranlib"
+          export STRIP="$TC/llvm-strip"
+          export NM="$TC/llvm-nm"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          export CFLAGS="-O2 -fPIC"
+          export CXXFLAGS="-O2 -fPIC"
+          export LDFLAGS="-Wl,-z,max-page-size=16384"
+
+          cat > "$PREFIX/cross.meson" <<EOF
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = '${{ matrix.cpu_family }}'
+          cpu = '${{ matrix.arch }}'
+          endian = 'little'
+          EOF
+
+          # freetype
+          wget -q "https://download.savannah.gnu.org/releases/freetype/freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
+          tar -xf "freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
+          meson setup "freetype-${{ env.FREETYPE_VERSION }}/build" "freetype-${{ env.FREETYPE_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dbrotli=disabled -Dbzip2=disabled -Dharfbuzz=disabled -Dpng=disabled -Dzlib=enabled
+          ninja -C "freetype-${{ env.FREETYPE_VERSION }}/build" install
+
+          # fribidi
+          wget -q "https://github.com/fribidi/fribidi/releases/download/v${{ env.FRIBIDI_VERSION }}/fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
+          tar -xf "fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
+          meson setup "fribidi-${{ env.FRIBIDI_VERSION }}/build" "fribidi-${{ env.FRIBIDI_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Ddocs=false -Dtests=false -Dbin=false
+          ninja -C "fribidi-${{ env.FRIBIDI_VERSION }}/build" install
+
+          # harfbuzz
+          wget -q "https://github.com/harfbuzz/harfbuzz/releases/download/${{ env.HARFBUZZ_VERSION }}/harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
+          tar -xf "harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
+          meson setup "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" "harfbuzz-${{ env.HARFBUZZ_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dtests=disabled -Ddocs=disabled -Dutilities=disabled
+          ninja -C "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" install
+
+          # libass
+          wget -q "https://github.com/libass/libass/releases/download/${{ env.LIBASS_VERSION }}/libass-${{ env.LIBASS_VERSION }}.tar.xz"
+          tar -xf "libass-${{ env.LIBASS_VERSION }}.tar.xz"
+          meson setup "libass-${{ env.LIBASS_VERSION }}/build" "libass-${{ env.LIBASS_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled
+          ninja -C "libass-${{ env.LIBASS_VERSION }}/build" install
+
+          # ffmpeg (static, mediacodec + jni enabled)
+          wget -q "https://ffmpeg.org/releases/ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
+          tar -xf "ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
+          mkdir -p ffmpeg-build && cd ffmpeg-build
+          EXTRA_FF_FLAGS=""
+          [ "${{ matrix.abi }}" = "x86" ] && EXTRA_FF_FLAGS="--disable-asm"
+          ../ffmpeg-${{ env.FFMPEG_VERSION }}/configure \
+            --prefix="$PREFIX" \
+            --enable-cross-compile \
+            --target-os=android \
+            --arch="${{ matrix.arch }}" \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --ranlib="$RANLIB" \
+            --nm="$NM" \
+            --strip="$STRIP" \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-programs \
+            --enable-pic \
+            --enable-jni \
+            --enable-mediacodec \
+            $EXTRA_FF_FLAGS \
+            --extra-cflags="-O2 -fPIC"
+          make -j"$(nproc)"
+          make install
+
+      - name: Build libmpv.so for Android (${{ matrix.abi }})
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+          TC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+          PREFIX="$PWD/android-prefix/${{ matrix.abi }}"
+
+          CC_BIN="$TC/${{ matrix.clang_triple }}${{ env.API_LEVEL }}-clang"
+          export "CARGO_TARGET_${{ matrix.cargo_env }}_LINKER=$CC_BIN"
+          export "CC_${{ matrix.cargo_env }}=$CC_BIN"
+          export "AR_${{ matrix.cargo_env }}=$TC/llvm-ar"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+
+          meson setup mpv/build mpv \
+            --cross-file "$PREFIX/cross.meson" \
+            --buildtype=release \
+            --default-library=shared \
+            -Drust-target=${{ matrix.rust_target }} \
+            -Dcplayer=false \
+            -Dlibmpv=true \
+            -Dandroid-media-ndk=enabled \
+            -Daaudio=enabled \
+            -Daudiotrack=enabled \
+            -Dopensles=enabled \
+            -Diconv=disabled \
+            -Dlua=disabled \
+            -Djavascript=disabled \
+            -Dmanpage-build=disabled \
+            -Dc_args="-I$PREFIX/include" \
+            -Dc_link_args="-L$PREFIX/lib -Wl,-z,max-page-size=16384"
+          meson compile -C mpv/build
+          "$TC/llvm-strip" --strip-unneeded mpv/build/libmpv.so* || true
+
+      - name: Package & verify Android SDK archive
+        run: |
+          VER="${{ inputs.version || 'dev' }}"
+          bash scripts/package-libmpv.sh \
+            --platform android \
+            --arch ${{ matrix.abi }} \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --version "$VER" \
+            --android-ndk-home "${{ steps.ndk.outputs.ndk-path }}" \
+            --android-abi ${{ matrix.abi }} \
+            --ndk-version "${{ env.NDK_VERSION }}"
+          bash scripts/verify-archive.sh dist/libmpv-android-${{ matrix.abi }}.tar.gz config/expected-symbols.txt
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-${{ matrix.abi }}
+          path: dist/libmpv-android-${{ matrix.abi }}.tar.gz
+          if-no-files-found: error

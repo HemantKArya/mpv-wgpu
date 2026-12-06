@@ -1,0 +1,169 @@
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE, REFERER, USER_AGENT};
+use reqwest::Client;
+use tokio::runtime::{Builder, Runtime};
+
+use crate::cache::DiskCacheMode;
+
+pub type UrlRefresher = Arc<dyn Fn(&str, u16) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct NetClientConfig {
+    pub user_agent: String,
+    pub referer: Option<String>,
+    pub custom_headers: Option<String>,
+    pub http_proxy: Option<String>,
+    pub timeout_secs: f64,
+    pub stall_timeout_secs: f64,
+    pub tls_verify: bool,
+    pub concurrency: usize,
+    pub chunk_size: usize,
+    pub max_cache_bytes: usize,
+    pub prefetch_tail: bool,
+    pub disk_cache_mode: DiskCacheMode,
+    pub disk_cache_dir: Option<String>,
+    pub max_disk_cache_bytes: u64,
+    pub cookie_header: Option<String>,
+    pub enable_http3: bool,
+    pub url_refresher: Option<UrlRefresher>,
+}
+
+impl fmt::Debug for NetClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetClientConfig")
+            .field("user_agent", &self.user_agent)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("stall_timeout_secs", &self.stall_timeout_secs)
+            .field("tls_verify", &self.tls_verify)
+            .field("concurrency", &self.concurrency)
+            .field("chunk_size", &self.chunk_size)
+            .field("max_cache_bytes", &self.max_cache_bytes)
+            .field("disk_cache_mode", &self.disk_cache_mode)
+            .field("max_disk_cache_bytes", &self.max_disk_cache_bytes)
+            .field("enable_http3", &self.enable_http3)
+            .field("has_url_refresher", &self.url_refresher.is_some())
+            .finish()
+    }
+}
+
+impl Default for NetClientConfig {
+    fn default() -> Self {
+        Self {
+            user_agent: "mpv-wgpu/0.1 (mpv-net HTTP/2)".to_string(),
+            referer: None,
+            custom_headers: None,
+            http_proxy: None,
+            timeout_secs: 15.0,
+            stall_timeout_secs: 8.0,
+            tls_verify: true,
+            concurrency: 4,
+            chunk_size: 1024 * 1024,
+            max_cache_bytes: 24 * 1024 * 1024,
+            prefetch_tail: true,
+            disk_cache_mode: DiskCacheMode::Auto,
+            disk_cache_dir: None,
+            max_disk_cache_bytes: 256 * 1024 * 1024,
+            cookie_header: None,
+            enable_http3: false,
+            url_refresher: None,
+        }
+    }
+}
+
+/// Shared multi-threaded Tokio runtime reused across all `MpvNet` streams so
+/// DNS/TCP/TLS/HTTP2 connection pools remain warm between seeks and playlist items.
+pub fn shared_runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("mpv-net-io")
+            .enable_all()
+            .build()
+            .expect("Failed to initialize mpv-net Tokio runtime")
+    })
+}
+
+pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
+    let mut headers = HeaderMap::new();
+    if let Ok(ua) = HeaderValue::from_str(&cfg.user_agent) {
+        headers.insert(USER_AGENT, ua);
+    }
+    if let Some(ref ref_str) = cfg.referer {
+        if !ref_str.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(ref_str) {
+                headers.insert(REFERER, val);
+            }
+        }
+    }
+    if let Some(ref cookie_str) = cfg.cookie_header {
+        let trimmed = cookie_str.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(trimmed) {
+                headers.insert(COOKIE, val);
+            }
+        }
+    }
+    if let Some(ref raw) = cfg.custom_headers {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.trim().as_bytes()),
+                    HeaderValue::from_str(v.trim()),
+                ) {
+                    headers.insert(name, val);
+                }
+            }
+        }
+    }
+
+    let connect_secs = if cfg.timeout_secs > 0.1 {
+        cfg.timeout_secs.min(10.0)
+    } else {
+        10.0
+    };
+    let stall_secs = if cfg.stall_timeout_secs > 0.1 {
+        cfg.stall_timeout_secs
+    } else {
+        8.0
+    };
+
+    // IMPORTANT: Use read_timeout (per-read idle stall watchdog) instead of total .timeout(),
+    // which previously killed long-lived progressive (200 OK) streams after 15 seconds.
+    let mut builder = Client::builder()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs_f64(connect_secs))
+        .read_timeout(Duration::from_secs_f64(stall_secs))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_adaptive_window(true);
+
+    #[cfg(feature = "http3")]
+    if cfg.enable_http3 {
+        builder = builder.http3_prior_knowledge();
+    }
+
+    if !cfg.tls_verify {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(ref proxy_url) = cfg.http_proxy {
+        if !proxy_url.is_empty() {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|e| format!("Invalid HTTP proxy '{proxy_url}': {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build reqwest client: {e}"))
+}

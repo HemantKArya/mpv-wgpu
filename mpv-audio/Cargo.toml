@@ -1,0 +1,13 @@
+[package]
+name = "mpv-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Lock-free real-time audio ring buffer and SIMD WSOLA time-stretch DSP for mpv"
+
+[lib]
+name = "mpv_audio"
+crate-type = ["rlib"]
+
+[dependencies]
+wide = "1.7"

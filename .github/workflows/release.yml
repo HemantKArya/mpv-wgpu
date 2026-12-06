@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g. 0.1.0 or 2026.12.06)'
+        required: true
+        type: string
+      skip_linux:
+        description: 'Skip Linux build'
+        type: boolean
+        default: false
+      skip_windows:
+        description: 'Skip Windows build'
+        type: boolean
+        default: false
+      skip_macos:
+        description: 'Skip macOS build'
+        type: boolean
+        default: false
+      skip_android:
+        description: 'Skip Android build'
+        type: boolean
+        default: false
+      skip_ios:
+        description: 'Skip iOS build'
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish as draft release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-slim
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
+          else
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: prepare
+    if: ${{ !inputs.skip_linux }}
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  windows:
+    needs: prepare
+    if: ${{ !inputs.skip_windows }}
+    uses: ./.github/workflows/build-windows.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  macos:
+    needs: prepare
+    if: ${{ !inputs.skip_macos }}
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  android:
+    needs: prepare
+    if: ${{ !inputs.skip_android }}
+    uses: ./.github/workflows/build-android.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  ios:
+    needs: prepare
+    if: ${{ !inputs.skip_ios }}
+    uses: ./.github/workflows/build-ios.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  publish:
+    name: Verify & Publish Release
+    needs: [prepare, linux, windows, macos, android, ios]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.linux.result == 'success' || needs.linux.result == 'skipped') &&
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
+      (needs.android.result == 'success' || needs.android.result == 'skipped') &&
+      (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify libmpv archives & generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-files
+          mv artifacts/*.tar.gz release-files/ 2>/dev/null || true
+          mv artifacts/*.zip release-files/ 2>/dev/null || true
+
+          for archive in release-files/libmpv-*.tar.gz; do
+            [ -f "$archive" ] || continue
+            bash scripts/verify-archive.sh "$archive" config/expected-symbols.txt
+          done
+
+          cd release-files
+          sha256sum *.tar.gz *.zip 2>/dev/null | sort -k2 > SHA256SUMS.txt || \
+            sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate Release Notes
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          cat > release-notes.md <<EOF
+          # mpv-wgpu + libmpv ${TAG}
+
+          Cross-platform prebuilt **libmpv** SDKs (compatible with \`libmpv-bins\`) and standalone **mpv** CLI player binaries powered by **wgpu**, Rust async streaming (\`mpv-net\`), lock-free audio DSP (\`mpv-audio\`), safe parsers (\`mpv-parse\`), sharded cache (\`mpv-cache\`), and Tokio IPC (\`mpv-ipc\`).
+
+          ## Artifacts
+
+          | File | Size | SHA-256 |
+          | --- | --- | --- |
+          EOF
+          for f in release-files/*.tar.gz release-files/*.zip; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            size="$(du -h "$f" | cut -f1)"
+            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16)..."
+            echo "| \`${name}\` | ${size} | \`${sha}\` |" >> release-notes.md
+          done
+
+          cat >> release-notes.md <<EOF
+
+          ## Quick Fetch
+
+          \`\`\`bash
+          # Auto-detect host platform & verify SHA-256:
+          ./scripts/fetch-deps.sh --repo ${{ github.repository }} --version ${TAG} --verify
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "mpv-wgpu ${VER}"
+          body_path: release-notes.md
+          draft: ${{ inputs.draft || false }}
+          files: release-files/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.prepare.outputs.version }}
