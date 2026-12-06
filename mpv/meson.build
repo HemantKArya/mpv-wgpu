@@ -45,9 +45,19 @@ mpv_wgpu_hdr = custom_target('mpv-wgpu-build',
     ],
 )
 
+cc_wgpu = meson.get_compiler('c')
 wgpu_sys_libs = []
+wgpu_sys_deps = []
 if host_machine.system() == 'windows'
-    wgpu_sys_libs += ['-ld3d12', '-ldxgi', '-lws2_32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32']
+    foreach wlib : ['d3d12', 'dxgi', 'd3dcompiler', 'opengl32', 'ws2_32', 'userenv',
+                    'bcrypt', 'ntdll', 'advapi32', 'crypt32', 'secur32', 'ncrypt',
+                    'iphlpapi', 'ole32', 'oleaut32', 'gdi32', 'user32', 'shell32',
+                    'synchronization', 'dbghelp']
+        wdep = cc_wgpu.find_library(wlib, required: false)
+        if wdep.found()
+            wgpu_sys_deps += wdep
+        endif
+    endforeach
 elif host_machine.system() == 'darwin'
     wgpu_sys_libs += ['-framework', 'Metal', '-framework', 'QuartzCore',
                       '-framework', 'CoreFoundation', '-framework', 'Foundation',
@@ -59,7 +69,7 @@ else
 endif
 
 wgpu_lib_name = 'libmpv_wgpu.a'
-if host_machine.system() == 'windows' and meson.get_compiler('c').get_id() == 'msvc'
+if host_machine.system() == 'windows' and cc_wgpu.get_id() == 'msvc'
     wgpu_lib_name = 'mpv_wgpu.lib'
 endif
 
@@ -70,11 +80,12 @@ else
     wgpu_staticlib_path = join_paths(workspace_target_dir, 'release', wgpu_lib_name)
 endif
 
-wgpu_gc_args = meson.get_compiler('c').get_supported_link_arguments(['-Wl,--gc-sections', '-Wl,-dead_strip'])
+wgpu_gc_args = cc_wgpu.get_supported_link_arguments(['-Wl,--gc-sections', '-Wl,-dead_strip'])
 
 wgpu_dep = declare_dependency(
     sources: mpv_wgpu_hdr,
     include_directories: include_directories('video/compat'),
+    dependencies: wgpu_sys_deps,
     link_args: [wgpu_staticlib_path] + wgpu_sys_libs + wgpu_gc_args,
 )
 

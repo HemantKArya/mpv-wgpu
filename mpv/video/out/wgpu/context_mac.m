@@ -1,3 +1,4 @@
+#import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include "config.h"

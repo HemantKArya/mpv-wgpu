@@ -179,6 +179,25 @@ struct pl_color_space {
     struct pl_hdr_metadata hdr;
 };
 
+/* Namespace compat symbols so they never collide with a system libplacebo.so linked by FFmpeg */
+#define pl_hdr_metadata_empty     mpv_compat_pl_hdr_metadata_empty
+#define pl_bit_encoding_equal     mpv_compat_pl_bit_encoding_equal
+#define pl_color_repr_equal       mpv_compat_pl_color_repr_equal
+#define pl_color_space_equal      mpv_compat_pl_color_space_equal
+#define pl_color_space_infer      mpv_compat_pl_color_space_infer
+#define pl_color_space_merge      mpv_compat_pl_color_space_merge
+#define pl_color_repr_merge       mpv_compat_pl_color_repr_merge
+#define pl_transform3x3_invert    mpv_compat_pl_transform3x3_invert
+#define pl_color_transfer_is_hdr  mpv_compat_pl_color_transfer_is_hdr
+#define pl_color_space_is_hdr     mpv_compat_pl_color_space_is_hdr
+#define pl_hdr_metadata_contains  mpv_compat_pl_hdr_metadata_contains
+#define pl_raw_primaries_get      mpv_compat_pl_raw_primaries_get
+#define pl_primaries_valid        mpv_compat_pl_primaries_valid
+#define pl_raw_primaries_similar  mpv_compat_pl_raw_primaries_similar
+#define pl_primaries_superset     mpv_compat_pl_primaries_superset
+#define pl_get_xyz2rgb_matrix     mpv_compat_pl_get_xyz2rgb_matrix
+#define pl_color_repr_decode      mpv_compat_pl_color_repr_decode
+
 extern const struct pl_hdr_metadata pl_hdr_metadata_empty;
 
 #define pl_color_repr_sdtv \

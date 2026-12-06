@@ -68,7 +68,7 @@ jobs:
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=lua51 \
+            -Dlua=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs
@@ -88,9 +88,18 @@ jobs:
               if path.lower().startswith(prefix.lower()):
                   shutil.copy2(path, "bundle-dlls/")
           PY
-          if [ -f mpv/libmpv/mpv.def ]; then
-            cp mpv/libmpv/mpv.def mpv/build/mpv.def
-            llvm-dlltool -m "${{ matrix.dlltool_arch }}" -d mpv/libmpv/mpv.def -l mpv/build/mpv.lib || true
+          python3 - <<'PY' || true
+          import re, subprocess
+          out = subprocess.check_output(["llvm-readobj", "--coff-exports", "mpv/build/libmpv-2.dll"], text=True)
+          names = sorted(set(re.findall(r"Name:\s+(mpv_\w+)", out)))
+          if names:
+              with open("mpv/build/mpv.def", "w") as f:
+                  f.write("EXPORTS\n")
+                  for n in names:
+                      f.write(f"    {n}\n")
+          PY
+          if [ -f mpv/build/mpv.def ]; then
+            llvm-dlltool -m "${{ matrix.dlltool_arch }}" -d mpv/build/mpv.def -l mpv/build/mpv.lib || true
           fi
 
       - name: Package & verify archives

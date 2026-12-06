@@ -27,6 +27,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install headless Vulkan/Mesa software driver (Lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+
       - name: Check workspace (all targets)
         run: cargo check --workspace --all-targets
 
@@ -203,7 +209,7 @@ jobs:
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=lua51 \
+            -Dlua=enabled \
             -Dmanpage-build=disabled
           meson compile -C mpv/build
 
