@@ -1846,6 +1846,8 @@ static void play_current_file(struct MPContext *mpctx)
     mpctx->last_chapter_flag = false;
     mpctx->last_chapter = -2;
     mpctx->paused = false;
+    mpctx->cache_last_rebuffer_end = 0;
+    mpctx->cache_rebuffer_streak = 0;
     mpctx->playing_msg_shown = false;
     mpctx->max_frames = -1;
     mpctx->video_speed = mpctx->audio_speed = opts->playback_speed;

@@ -1485,16 +1485,27 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
     if (demuxer->opts->index_mode != 1)
         avfc->flags |= AVFMT_FLAG_IGNIDX;
 
-    if (lavfdopts->probesize) {
-        if (av_opt_set_int(avfc, "probesize", lavfdopts->probesize, 0) < 0)
+    bool is_net = (priv->stream && priv->stream->is_network) ||
+                  priv->format_hack.nested_network || priv->format_hack.is_network;
+    bool is_stream_fmt = matches_avinputformat_name(priv, "hls") ||
+                         matches_avinputformat_name(priv, "dash") ||
+                         matches_avinputformat_name(priv, "mpegts");
+
+    int64_t probesize = lavfdopts->probesize;
+    if (!probesize && is_net && is_stream_fmt)
+        probesize = 1 * 1024 * 1024;
+    if (probesize) {
+        if (av_opt_set_int(avfc, "probesize", probesize, 0) < 0)
             MP_ERR(demuxer, "couldn't set option probesize to %"PRId64"\n",
-                   lavfdopts->probesize);
+                   probesize);
     }
 
     if (priv->format_hack.analyzeduration)
         analyze_duration = priv->format_hack.analyzeduration;
     if (lavfdopts->analyzeduration)
         analyze_duration = lavfdopts->analyzeduration;
+    if (!analyze_duration && is_net && is_stream_fmt)
+        analyze_duration = 1.5f;
     if (analyze_duration > 0) {
         if (av_opt_set_int(avfc, "analyzeduration",
                            analyze_duration * AV_TIME_BASE, 0) < 0)

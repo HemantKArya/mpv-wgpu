@@ -445,6 +445,8 @@ typedef struct MPContext {
     bool paused_for_cache;
     bool demux_underrun;
     double cache_stop_time;
+    double cache_last_rebuffer_end;
+    int cache_rebuffer_streak;
     int cache_buffer;
     double cache_update_pts;
 

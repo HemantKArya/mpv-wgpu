@@ -758,6 +758,7 @@ static void handle_update_cache(struct MPContext *mpctx)
 
     int cache_buffer = 100;
     bool use_pause_on_low_cache = opts->cache_pause && mpctx->play_dir > 0;
+    double pause_wait = opts->cache_pause_wait;
 
     if (!mpctx->restart_complete) {
         // Audio or video is restarting, and initial buffering is enabled. Make
@@ -766,10 +767,23 @@ static void handle_update_cache(struct MPContext *mpctx)
         use_pause_on_low_cache &= opts->cache_pause_initial &&
                                     (mpctx->video_status == STATUS_READY ||
                                      mpctx->audio_status == STATUS_READY);
+        mpctx->cache_rebuffer_streak = 0;
+        mpctx->cache_last_rebuffer_end = 0;
+    } else if (opts->cache_pause_wait >= 1.0) {
+        if (!mpctx->paused_for_cache && mpctx->cache_rebuffer_streak > 0 &&
+            mpctx->cache_last_rebuffer_end > 0 &&
+            now - mpctx->cache_last_rebuffer_end > 15.0)
+        {
+            mpctx->cache_rebuffer_streak = 0;
+        }
+        if (mpctx->paused_for_cache && mpctx->cache_rebuffer_streak > 0) {
+            pause_wait = MPMIN(opts->cache_pause_wait +
+                               (double)mpctx->cache_rebuffer_streak * 1.0, 3.0);
+        }
     }
 
     bool is_low = use_pause_on_low_cache && !s.idle && !s.eof &&
-                  s.ts_info.duration < opts->cache_pause_wait;
+                  s.ts_info.duration < pause_wait;
 
     // Enter buffering state only if there actually was an underrun (or if
     // initial caching before playback restart is used).
@@ -800,8 +814,25 @@ static void handle_update_cache(struct MPContext *mpctx)
         mpctx->paused_for_cache = need_wait;
         update_internal_pause_state(mpctx);
         force_update = true;
-        if (mpctx->paused_for_cache)
+        if (mpctx->paused_for_cache) {
             mpctx->cache_stop_time = now;
+            if (mpctx->restart_complete && opts->cache_pause_wait >= 1.0) {
+                if (mpctx->cache_last_rebuffer_end > 0 &&
+                    now - mpctx->cache_last_rebuffer_end <= 15.0)
+                {
+                    mpctx->cache_rebuffer_streak =
+                        MPMIN(mpctx->cache_rebuffer_streak + 1, 2);
+                } else {
+                    mpctx->cache_rebuffer_streak = 0;
+                }
+                if (mpctx->cache_rebuffer_streak > 0) {
+                    pause_wait = MPMIN(opts->cache_pause_wait +
+                                       (double)mpctx->cache_rebuffer_streak * 1.0, 3.0);
+                }
+            }
+        } else {
+            mpctx->cache_last_rebuffer_end = now;
+        }
     }
 
     if (!mpctx->paused_for_cache)
@@ -809,7 +840,7 @@ static void handle_update_cache(struct MPContext *mpctx)
 
     if (mpctx->paused_for_cache) {
         cache_buffer =
-            100 * MPCLAMP(s.ts_info.duration / opts->cache_pause_wait, 0, 0.99);
+            100 * MPCLAMP(s.ts_info.duration / pause_wait, 0, 0.99);
         mp_set_timeout(mpctx, 0.2);
     }
 

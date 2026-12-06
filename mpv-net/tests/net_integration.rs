@@ -170,7 +170,12 @@ fn test_parallel_range_speedup_tail_prefetch_and_retry() {
     let tail_pos = (payload.len() - 4096) as u64;
     s2.seek(tail_pos).unwrap();
     let mut tail_buf = vec![0u8; 4096];
-    let tn = s2.read(&mut tail_buf).unwrap();
+    let mut tn = 0usize;
+    while tn < tail_buf.len() {
+        let n = s2.read(&mut tail_buf[tn..]).unwrap();
+        assert!(n > 0);
+        tn += n;
+    }
     assert_eq!(tn, 4096);
     assert_eq!(&tail_buf[..], &payload[tail_pos as usize..]);
 
@@ -1106,4 +1111,285 @@ fn test_http_client_pool_reuse() {
     }
 
     assert_eq!(accepts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn test_progressive_open_and_seek_streaming() {
+    let payload = Arc::new(make_deterministic_payload(2 * 1024 * 1024));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let d = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = d.len() - 1;
+                    for line in req.lines() {
+                        if let Some(rest) = line
+                            .strip_prefix("Range: bytes=")
+                            .or_else(|| line.strip_prefix("range: bytes="))
+                        {
+                            let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                        }
+                    }
+                    let slice = &d[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                        d.len(),
+                        slice.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    // Drip 16 KiB every 25 ms (~1.6 s per 1 MiB chunk).
+                    for part in slice.chunks(16 * 1024) {
+                        if sock.write_all(part).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        chunk_size: 1024 * 1024,
+        concurrency: 1,
+        prefetch_tail: false,
+        disk_cache_mode: mpv_net::DiskCacheMode::Off,
+        ..Default::default()
+    };
+
+    let t0 = Instant::now();
+    let s = FastHttpStream::open(&format!("http://{addr}/progressive.mp4"), cfg).unwrap();
+    let mut head = vec![0u8; 32 * 1024];
+    let mut off = 0usize;
+    while off < head.len() {
+        let n = s.read(&mut head[off..]).unwrap();
+        assert!(n > 0);
+        off += n;
+    }
+    let dt_open_head = t0.elapsed();
+    assert!(
+        dt_open_head < Duration::from_millis(500),
+        "Expected progressive open + 32 KiB read < 500ms, took {dt_open_head:?}"
+    );
+    assert_eq!(&head[..], &payload[..32 * 1024]);
+
+    let seek_pos = 1024 * 1024u64;
+    let t1 = Instant::now();
+    assert_eq!(s.seek(seek_pos).unwrap(), seek_pos);
+    let mut seek_head = vec![0u8; 32 * 1024];
+    let mut soff = 0usize;
+    while soff < seek_head.len() {
+        let n = s.read(&mut seek_head[soff..]).unwrap();
+        assert!(n > 0);
+        soff += n;
+    }
+    let dt_seek_head = t1.elapsed();
+    assert!(
+        dt_seek_head < Duration::from_millis(500),
+        "Expected progressive uncached seek + 32 KiB read < 500ms, took {dt_seek_head:?}"
+    );
+    assert_eq!(
+        &seek_head[..],
+        &payload[seek_pos as usize..seek_pos as usize + 32 * 1024]
+    );
+}
+
+#[test]
+fn test_abr_lazy_variant_open_and_progressive_segment() {
+    let seg0 = Arc::new(make_deterministic_payload(256 * 1024));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let s0 = Arc::clone(&seg0);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let s0 = Arc::clone(&s0);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    match path {
+                        "/master.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\n360p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n720p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080p.m3u8\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/360p.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/720p.m3u8" | "/1080p.m3u8" => {
+                            // Slow unused variant playlists; open() must not block on them.
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/seg0.ts" => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\n\r\n",
+                                s0.len()
+                            );
+                            if sock.write_all(hdr.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            for part in s0.chunks(16 * 1024) {
+                                if sock.write_all(part).await.is_err() {
+                                    return;
+                                }
+                                let _ = sock.flush().await;
+                                tokio::time::sleep(Duration::from_millis(35)).await;
+                            }
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let t_open = Instant::now();
+    let abr = AbrStream::open(
+        &format!("http://{addr}/master.m3u8"),
+        NetClientConfig::default(),
+        AbrMode::ManualVariant(0),
+    )
+    .unwrap();
+    let dt_open = t_open.elapsed();
+    assert!(
+        dt_open < Duration::from_millis(350),
+        "Expected lazy AbrStream::open() < 350ms, took {dt_open:?}"
+    );
+    assert_eq!(abr.variants().len(), 3);
+
+    let t_first = Instant::now();
+    let mut got = Vec::with_capacity(seg0.len());
+    let mut chunk = [0u8; 16 * 1024];
+    while got.len() < 16 * 1024 {
+        let n = abr.read(&mut chunk[..16 * 1024 - got.len()]).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&chunk[..n]);
+    }
+    let dt_first = t_first.elapsed();
+    assert!(
+        dt_first < Duration::from_millis(300),
+        "Expected progressive first 16 KiB < 300ms (before 560ms segment finishes), took {dt_first:?}"
+    );
+
+    loop {
+        let n = abr.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(got, *seg0);
+}
+
+#[test]
+fn test_disk_spill_does_not_block_ram_reads() {
+    let payload = Arc::new(make_deterministic_payload(3 * 1024 * 1024));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let d = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                    d.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&d).await;
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        chunk_size: 256 * 1024,
+        max_cache_bytes: 512 * 1024,
+        disk_cache_mode: mpv_net::DiskCacheMode::Auto,
+        prefetch_tail: false,
+        ..Default::default()
+    };
+    let s = FastHttpStream::open(&format!("http://{addr}/spill.mp4"), cfg).unwrap();
+
+    let mut got = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < got.len() {
+        let n = s.read(&mut got[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(off, payload.len());
+    assert_eq!(got, *payload);
+
+    let st = s.stats();
+    assert!(st.cached_disk_bytes > 0, "Expected non-blocking disk spill > 0");
+
+    let back_pos = 300 * 1024u64;
+    assert_eq!(s.seek(back_pos).unwrap(), back_pos);
+    let mut back = vec![0u8; 64 * 1024];
+    let mut boff = 0usize;
+    while boff < back.len() {
+        let n = s.read(&mut back[boff..]).unwrap();
+        assert!(n > 0);
+        boff += n;
+    }
+    assert_eq!(&back[..], &payload[back_pos as usize..back_pos as usize + 64 * 1024]);
 }

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -101,6 +102,40 @@ struct ClientKey {
     tls_verify: bool,
     cookie_header: Option<String>,
     enable_http3: bool,
+}
+
+static LAST_ESTIMATED_BPS: AtomicU64 = AtomicU64::new(0);
+
+/// Records a completed transfer sample into the process-wide EWMA bandwidth
+/// estimator so new ABR streams can pick an informed starting variant immediately.
+pub fn record_global_bandwidth(bytes: usize, elapsed: Duration) {
+    if bytes < 16 * 1024 {
+        return;
+    }
+    let secs = elapsed.as_secs_f64().max(0.0005);
+    let sample_bps = ((bytes as f64) * 8.0 / secs) as u64;
+    let mut prev = LAST_ESTIMATED_BPS.load(Ordering::Relaxed);
+    loop {
+        let next = if prev == 0 {
+            sample_bps
+        } else {
+            ((prev as f64) * 0.7 + (sample_bps as f64) * 0.3) as u64
+        };
+        match LAST_ESTIMATED_BPS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Returns the last measured process-wide bandwidth in bits per second, or 0 if unset.
+pub fn global_estimated_bps() -> u64 {
+    LAST_ESTIMATED_BPS.load(Ordering::Relaxed)
 }
 
 static CLIENT_POOL: OnceLock<Mutex<Vec<(ClientKey, Client)>>> = OnceLock::new();

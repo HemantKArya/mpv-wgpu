@@ -2674,6 +2674,13 @@ static void update_opts(struct demuxer *demuxer)
         in->max_bytes_bw = MPMIN(in->max_bytes_bw, 4 * 1024 * 1024);
         in->min_secs = MPMIN(in->min_secs, 15.0);
     }
+    if (use_cache && !opts->low_memory &&
+        opts->hyst_secs == 0 && opts->hyst_bytes == 0 &&
+        in->max_bytes >= 32 * 1024 * 1024)
+    {
+        in->hyst_bytes = (in->max_bytes / 4) * 3;
+        in->hyst_secs = 15.0;
+    }
     in->seekable_cache = seekable == 1;
     if (in->d_thread->no_cache_seeking)
         in->seekable_cache = false;

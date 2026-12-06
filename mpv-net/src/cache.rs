@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
@@ -104,19 +105,52 @@ impl DiskSpool {
         }
         Some(Bytes::from(buf))
     }
+}
 
-    fn contains(&self, idx: u64) -> bool {
-        self.slots.contains_key(&idx)
+struct DiskSpoolHolder {
+    spool: Option<DiskSpool>,
+    disk_dir: Option<PathBuf>,
+    max_disk_bytes: u64,
+    init_failed: bool,
+}
+
+/// Thread-safe handle for spilling and reading evicted chunks on a blocking
+/// worker thread without holding the RAM cache mutex.
+pub struct DiskSpoolHandle {
+    inner: Mutex<DiskSpoolHolder>,
+}
+
+impl DiskSpoolHandle {
+    pub fn new(disk_dir: Option<String>, max_disk_bytes: u64) -> Self {
+        Self {
+            inner: Mutex::new(DiskSpoolHolder {
+                spool: None,
+                disk_dir: disk_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                max_disk_bytes: max_disk_bytes.max(1024 * 1024),
+                init_failed: false,
+            }),
+        }
     }
 
-    fn disk_bytes(&self) -> u64 {
-        self.used_bytes
+    pub fn write_chunk(&self, idx: u64, data: &[u8]) -> bool {
+        let mut h = self.inner.lock().unwrap();
+        if h.spool.is_none() && !h.init_failed {
+            match DiskSpool::new(h.disk_dir.as_deref(), h.max_disk_bytes) {
+                Ok(sp) => h.spool = Some(sp),
+                Err(_) => {
+                    h.init_failed = true;
+                    return false;
+                }
+            }
+        }
+        h.spool
+            .as_mut()
+            .is_some_and(|sp| sp.write_chunk(idx, data))
     }
 
-    fn min_max_idx(&self) -> Option<(u64, u64)> {
-        let first = *self.slots.keys().next()?;
-        let last = *self.slots.keys().next_back()?;
-        Some((first, last))
+    pub fn read_chunk(&self, idx: u64) -> Option<Bytes> {
+        let mut h = self.inner.lock().unwrap();
+        h.spool.as_mut().and_then(|sp| sp.read_chunk(idx))
     }
 }
 
@@ -133,11 +167,10 @@ pub struct SparseSpoolCache {
     ram_bytes: usize,
     max_ram_bytes: usize,
     chunk_size: usize,
-    spool: Option<DiskSpool>,
     disk_mode: DiskCacheMode,
-    disk_dir: Option<PathBuf>,
-    max_disk_bytes: u64,
-    spool_init_failed: bool,
+    pending_spill: HashMap<u64, Bytes>,
+    disk_keys: BTreeSet<u64>,
+    disk_bytes_written: u64,
     pub in_flight: HashSet<u64>,
     pub epoch: u64,
     pub seek_cancel: CancellationToken,
@@ -149,8 +182,6 @@ impl SparseSpoolCache {
         max_ram_bytes: usize,
         chunk_size: usize,
         disk_mode: DiskCacheMode,
-        disk_dir: Option<String>,
-        max_disk_bytes: u64,
         seek_cancel: CancellationToken,
     ) -> Self {
         Self {
@@ -158,11 +189,10 @@ impl SparseSpoolCache {
             ram_bytes: 0,
             max_ram_bytes: max_ram_bytes.max(chunk_size * 2),
             chunk_size: chunk_size.max(16 * 1024),
-            spool: None,
             disk_mode,
-            disk_dir: disk_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
-            max_disk_bytes: max_disk_bytes.max(1024 * 1024),
-            spool_init_failed: false,
+            pending_spill: HashMap::new(),
+            disk_keys: BTreeSet::new(),
+            disk_bytes_written: 0,
             in_flight: HashSet::new(),
             epoch: 0,
             seek_cancel,
@@ -171,48 +201,68 @@ impl SparseSpoolCache {
     }
 
     pub fn insert_initial(&mut self, idx: u64, data: Bytes) {
-        self.ram_bytes = self.ram_bytes.saturating_add(data.len());
-        self.ram_chunks.insert(idx, data);
-    }
-
-    pub fn contains(&self, idx: u64) -> bool {
-        self.ram_chunks.contains_key(&idx)
-            || self.spool.as_ref().is_some_and(|s| s.contains(idx))
-    }
-
-    pub fn get(&mut self, idx: u64, cur_idx: u64, is_sequential: bool) -> Option<Bytes> {
-        if let Some(b) = self.ram_chunks.get(&idx) {
-            return Some(b.clone());
-        }
-        let promoted = self.spool.as_mut().and_then(|s| s.read_chunk(idx))?;
-        self.insert_ram_only(idx, promoted.clone(), cur_idx, is_sequential);
-        Some(promoted)
-    }
-
-    pub fn insert(&mut self, idx: u64, data: Bytes, cur_idx: u64, is_sequential: bool) {
-        self.in_flight.remove(&idx);
-        self.insert_ram_only(idx, data, cur_idx, is_sequential);
-    }
-
-    fn insert_ram_only(&mut self, idx: u64, data: Bytes, cur_idx: u64, is_sequential: bool) {
         if let Some(old) = self.ram_chunks.insert(idx, data.clone()) {
             self.ram_bytes = self.ram_bytes.saturating_sub(old.len());
         }
         self.ram_bytes = self.ram_bytes.saturating_add(data.len());
-        self.evict_excess(idx, cur_idx, is_sequential);
     }
 
-    fn ensure_spool(&mut self) -> Option<&mut DiskSpool> {
-        if self.spool.is_none() && !self.spool_init_failed {
-            match DiskSpool::new(self.disk_dir.as_deref(), self.max_disk_bytes) {
-                Ok(sp) => self.spool = Some(sp),
-                Err(_) => self.spool_init_failed = true,
-            }
+    pub fn contains(&self, idx: u64) -> bool {
+        self.ram_chunks.contains_key(&idx)
+            || self.pending_spill.contains_key(&idx)
+            || self.disk_keys.contains(&idx)
+    }
+
+    pub fn get_ram_or_pending(&self, idx: u64) -> Option<Bytes> {
+        self.ram_chunks
+            .get(&idx)
+            .cloned()
+            .or_else(|| self.pending_spill.get(&idx).cloned())
+    }
+
+    pub fn has_on_disk(&self, idx: u64) -> bool {
+        self.disk_keys.contains(&idx)
+    }
+
+    pub fn insert(
+        &mut self,
+        idx: u64,
+        data: Bytes,
+        cur_idx: u64,
+        is_sequential: bool,
+    ) -> Vec<(u64, Bytes)> {
+        self.in_flight.remove(&idx);
+        self.insert_ram_only(idx, data, cur_idx, is_sequential)
+    }
+
+    pub fn insert_ram_only(
+        &mut self,
+        idx: u64,
+        data: Bytes,
+        cur_idx: u64,
+        is_sequential: bool,
+    ) -> Vec<(u64, Bytes)> {
+        self.pending_spill.remove(&idx);
+        if let Some(old) = self.ram_chunks.insert(idx, data.clone()) {
+            self.ram_bytes = self.ram_bytes.saturating_sub(old.len());
         }
-        self.spool.as_mut()
+        self.ram_bytes = self.ram_bytes.saturating_add(data.len());
+        self.evict_excess(idx, cur_idx, is_sequential)
     }
 
-    fn evict_excess(&mut self, protect_idx: u64, cur_idx: u64, is_sequential: bool) {
+    pub fn mark_spilled(&mut self, idx: u64, written_len: usize, ok: bool) {
+        self.pending_spill.remove(&idx);
+        if ok && self.disk_keys.insert(idx) {
+            self.disk_bytes_written = self.disk_bytes_written.saturating_add(written_len as u64);
+        }
+    }
+
+    fn evict_excess(
+        &mut self,
+        protect_idx: u64,
+        cur_idx: u64,
+        is_sequential: bool,
+    ) -> Vec<(u64, Bytes)> {
         let back_keep = (self.max_ram_bytes / (4 * self.chunk_size)).max(2) as u64;
         let min_keep = cur_idx.saturating_sub(back_keep);
         let should_spill = match self.disk_mode {
@@ -220,6 +270,7 @@ impl SparseSpoolCache {
             DiskCacheMode::Auto => is_sequential,
             DiskCacheMode::On => true,
         };
+        let mut spilled = Vec::new();
 
         while self.ram_bytes > self.max_ram_bytes && self.ram_chunks.len() > 2 {
             let behind_key = self
@@ -243,15 +294,15 @@ impl SparseSpoolCache {
             }
             if let Some(removed) = self.ram_chunks.remove(&evict_key) {
                 self.ram_bytes = self.ram_bytes.saturating_sub(removed.len());
-                if should_spill {
-                    if let Some(spool) = self.ensure_spool() {
-                        let _ = spool.write_chunk(evict_key, &removed);
-                    }
+                if should_spill && !self.disk_keys.contains(&evict_key) {
+                    self.pending_spill.insert(evict_key, removed.clone());
+                    spilled.push((evict_key, removed));
                 }
             } else {
                 break;
             }
         }
+        spilled
     }
 
     pub fn ram_bytes(&self) -> u64 {
@@ -259,7 +310,13 @@ impl SparseSpoolCache {
     }
 
     pub fn disk_bytes(&self) -> u64 {
-        self.spool.as_ref().map_or(0, DiskSpool::disk_bytes)
+        let pending_bytes: u64 = self
+            .pending_spill
+            .iter()
+            .filter(|(k, _)| !self.disk_keys.contains(k))
+            .map(|(_, b)| b.len() as u64)
+            .sum();
+        self.disk_bytes_written.saturating_add(pending_bytes)
     }
 
     pub fn cached_byte_range(&self, total_size: Option<u64>) -> (u64, u64) {
@@ -272,9 +329,15 @@ impl SparseSpoolCache {
             min_idx = Some(first);
             max_idx = Some(last);
         }
-        if let Some((sf, sl)) = self.spool.as_ref().and_then(DiskSpool::min_max_idx) {
+        if let (Some(&sf), Some(&sl)) =
+            (self.disk_keys.first(), self.disk_keys.last())
+        {
             min_idx = Some(min_idx.map_or(sf, |m| m.min(sf)));
             max_idx = Some(max_idx.map_or(sl, |m| m.max(sl)));
+        }
+        for &pk in self.pending_spill.keys() {
+            min_idx = Some(min_idx.map_or(pk, |m| m.min(pk)));
+            max_idx = Some(max_idx.map_or(pk, |m| m.max(pk)));
         }
 
         let (Some(lo), Some(hi)) = (min_idx, max_idx) else {
@@ -285,6 +348,7 @@ impl SparseSpoolCache {
         let hi_len = self
             .ram_chunks
             .get(&hi)
+            .or_else(|| self.pending_spill.get(&hi))
             .map_or(csz, |b| b.len() as u64);
         let mut end = hi.saturating_mul(csz).saturating_add(hi_len);
         if let Some(t) = total_size {
