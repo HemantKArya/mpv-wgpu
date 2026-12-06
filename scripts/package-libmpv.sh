@@ -203,6 +203,16 @@ case "$PLATFORM" in
       cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v zip >/dev/null 2>&1; then
         (cd "$CLI_STAGING" && zip -qr "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.zip" .)
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$CLI_STAGING" "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.zip" <<'PY'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, _, files in os.walk(src):
+        for f in sorted(files):
+            full = os.path.join(root, f)
+            zf.write(full, os.path.relpath(full, src))
+PY
       else
         tar -czf "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.tar.gz" -C "$CLI_STAGING" .
       fi

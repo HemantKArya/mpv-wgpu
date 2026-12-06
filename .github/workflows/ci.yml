@@ -219,6 +219,7 @@ jobs:
         with:
           msystem: ${{ matrix.msys }}
           update: true
+          install: zip
           pacboy: >-
             ca-certificates:p
             cc:p
@@ -236,7 +237,6 @@ jobs:
             rust:p
             uchardet:p
             zimg:p
-            zip:p
 
       - name: Configure & compile mpv + libmpv
         run: |
