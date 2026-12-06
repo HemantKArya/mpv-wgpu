@@ -1,9 +1,9 @@
-#[cfg(feature = "zero-copy")]
+#[cfg(all(feature = "zero-copy", target_os = "linux"))]
 use wgpu::{
     Device, Extent3d, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
     TextureUses,
 };
-#[cfg(not(feature = "zero-copy"))]
+#[cfg(not(all(feature = "zero-copy", target_os = "linux")))]
 use wgpu::{Device, Texture, TextureFormat};
 
 use crate::types::MpvWgpuZeroCopyDesc;

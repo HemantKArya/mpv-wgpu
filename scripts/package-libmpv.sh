@@ -117,21 +117,27 @@ done
 # 3. Platform libraries (+ optional CLI)
 case "$PLATFORM" in
   linux|android)
-    mapfile -t libs < <(find "$BUILD_DIR" -maxdepth 1 \( -type f -o -type l \) -name 'libmpv.so*' | sort)
+    libs=()
+    while IFS= read -r f; do
+      [ -n "$f" ] && libs+=("$f")
+    done < <(find "$BUILD_DIR" -maxdepth 1 \( -type f -o -type l \) -name 'libmpv.so*' | sort)
     if [ ${#libs[@]} -eq 0 ]; then
       echo "Error: No libmpv.so* found in $BUILD_DIR" >&2
       exit 1
     fi
     cp -a "${libs[@]}" "$STAGING/lib/"
     if [ ! -e "$STAGING/lib/libmpv.so" ]; then
-      top_so="$(basename "$(find "$STAGING/lib" -maxdepth 1 -name 'libmpv.so.*' -type f | sort -V | tail -n 1)")"
-      if [ -n "$top_so" ]; then
-        ln -sf "$top_so" "$STAGING/lib/libmpv.so"
+      top_path="$(find "$STAGING/lib" -maxdepth 1 -name 'libmpv.so.*' -type f | sort | tail -n 1 || true)"
+      if [ -n "$top_path" ]; then
+        ln -sf "$(basename "$top_path")" "$STAGING/lib/libmpv.so"
       fi
     fi
 
     if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
-      mapfile -t bundle_libs < <(find "$BUNDLE_LIBS_DIR" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' | sort)
+      bundle_libs=()
+      while IFS= read -r f; do
+        [ -n "$f" ] && bundle_libs+=("$f")
+      done < <(find "$BUNDLE_LIBS_DIR" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' | sort)
       [ ${#bundle_libs[@]} -gt 0 ] && cp -a "${bundle_libs[@]}" "$STAGING/lib/"
     fi
 
@@ -169,10 +175,14 @@ case "$PLATFORM" in
 
   windows)
     mkdir -p "$STAGING/bin"
-    shopt -s nullglob
-    dlls=("$BUILD_DIR"/libmpv*.dll "$BUILD_DIR"/mpv-*.dll)
-    implibs=("$BUILD_DIR"/libmpv*.dll.a "$BUILD_DIR"/mpv.lib "$BUILD_DIR"/libmpv.lib)
-    shopt -u nullglob
+    dlls=()
+    for f in "$BUILD_DIR"/libmpv*.dll "$BUILD_DIR"/mpv-*.dll; do
+      [ -e "$f" ] && dlls+=("$f")
+    done
+    implibs=()
+    for f in "$BUILD_DIR"/libmpv*.dll.a "$BUILD_DIR"/mpv.lib "$BUILD_DIR"/libmpv.lib; do
+      [ -e "$f" ] && implibs+=("$f")
+    done
     if [ ${#dlls[@]} -eq 0 ]; then
       echo "Error: No libmpv DLL found in $BUILD_DIR" >&2
       exit 1
@@ -200,16 +210,19 @@ case "$PLATFORM" in
     ;;
 
   macos)
-    mapfile -t dylibs < <(find "$BUILD_DIR" -maxdepth 1 \( -type f -o -type l \) -name 'libmpv*.dylib' | sort)
+    dylibs=()
+    while IFS= read -r f; do
+      [ -n "$f" ] && dylibs+=("$f")
+    done < <(find "$BUILD_DIR" -maxdepth 1 \( -type f -o -type l \) -name 'libmpv*.dylib' | sort)
     if [ ${#dylibs[@]} -eq 0 ]; then
       echo "Error: No libmpv*.dylib found in $BUILD_DIR" >&2
       exit 1
     fi
     cp -a "${dylibs[@]}" "$STAGING/lib/"
     if [ ! -e "$STAGING/lib/libmpv.dylib" ]; then
-      ver_dylib="$(basename "$(find "$STAGING/lib" -maxdepth 1 -name 'libmpv.*.dylib' -type f | sort -V | tail -n 1)")"
-      if [ -n "$ver_dylib" ]; then
-        ln -sf "$ver_dylib" "$STAGING/lib/libmpv.dylib"
+      ver_path="$(find "$STAGING/lib" -maxdepth 1 -name 'libmpv.*.dylib' -type f | sort | tail -n 1 || true)"
+      if [ -n "$ver_path" ]; then
+        ln -sf "$(basename "$ver_path")" "$STAGING/lib/libmpv.dylib"
       fi
     fi
 

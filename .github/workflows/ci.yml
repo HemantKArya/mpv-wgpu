@@ -133,6 +133,7 @@ jobs:
 
       - name: Configure & compile mpv + libmpv
         run: |
+          export MACOSX_DEPLOYMENT_TARGET=15.0
           PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig" \
           meson setup mpv/build mpv \
             --buildtype=release \

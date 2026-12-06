@@ -4,9 +4,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use raw_window_handle::{
-    AndroidNdkWindowHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
-    WaylandDisplayHandle, WaylandWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
-    XlibDisplayHandle, XlibWindowHandle,
+    AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
+    WaylandWindowHandle, Win32WindowHandle, WindowsDisplayHandle, XlibDisplayHandle,
+    XlibWindowHandle,
 };
 use wgpu::{
     Adapter, Backends, CompositeAlphaMode, Device, DeviceDescriptor, ExperimentalFeatures,
@@ -392,7 +392,7 @@ fn create_surface_from_desc(
             }
             #[cfg(not(target_vendor = "apple"))]
             {
-                let _ = (surf.window, AppKitWindowHandle::new);
+                let _ = surf.window;
                 Err("Metal surface requested on non-Apple target".to_string())
             }
         }
