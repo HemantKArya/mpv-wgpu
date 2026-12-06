@@ -139,11 +139,11 @@ const struct m_sub_options demux_conf = {
     .size = sizeof(struct demux_opts),
     .defaults = &(const struct demux_opts){
         .enable_cache = -1, // auto
-        .max_bytes = 48 * 1024 * 1024,
-        .max_bytes_bw = 16 * 1024 * 1024,
+        .max_bytes = 150 * 1024 * 1024,
+        .max_bytes_bw = 50 * 1024 * 1024,
         .donate_fw = true,
         .min_secs = 1.0,
-        .min_secs_cache = 120.0,
+        .min_secs_cache = 1000.0 * 60 * 60,
         .seekable_cache = -1,
         .index_mode = 1,
         .mf_fps = 1.0,
@@ -644,17 +644,9 @@ static void update_seek_ranges(struct demux_cached_range *range)
 
         if (queue->ds->selected && queue->ds->eager) {
             bool empty = queue->is_eof && !queue->head;
-            // If an eager stream simply hasn't accumulated 2 keyframes yet while
-            // still buffering, don't poison valid ranges of sibling streams.
             if (queue->seek_start == MP_NOPTS_VALUE &&
                 queue->seek_end == MP_NOPTS_VALUE && !empty)
-            {
-                if (!queue->is_eof && queue->head) {
-                    range->is_eof = false;
-                    continue;
-                }
                 goto broken;
-            }
 
             if (queue->is_bof) {
                 min_start_pts = MP_PTS_MIN(min_start_pts, queue->seek_start);
@@ -672,9 +664,7 @@ static void update_seek_ranges(struct demux_cached_range *range)
             range->is_eof &= queue->is_eof;
             range->is_bof &= queue->is_bof;
 
-            if (queue->seek_start >= queue->seek_end && !empty &&
-                !(queue->seek_start == queue->seek_end &&
-                  queue->seek_start != MP_NOPTS_VALUE))
+            if (queue->seek_start >= queue->seek_end && !empty)
                 goto broken;
         }
     }
@@ -2339,8 +2329,6 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
             in->demux_ts <= ds->force_read_until);
 }
 
-static void prune_old_packets(struct demux_internal *in);
-
 // Returns true if there was "progress" (lock was released temporarily).
 static bool read_packet(struct demux_internal *in)
 {
@@ -2394,13 +2382,6 @@ static bool read_packet(struct demux_internal *in)
 
     MP_TRACE(in, "bytes=%zd, read_more=%d prefetch_more=%d, refresh_more=%d\n",
              (size_t)total_fw_bytes, read_more, prefetch_more, refresh_more);
-    if (total_fw_bytes >= in->max_bytes) {
-        // First reclaim any old backward/unneeded packets before giving up
-        prune_old_packets(in);
-        total_fw_bytes = 0;
-        for (int n = 0; n < in->num_streams; n++)
-            total_fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
-    }
     if (total_fw_bytes >= in->max_bytes) {
         // if we hit the limit just by prefetching, simply stop prefetching
         if (!read_more) {
@@ -3885,7 +3866,7 @@ static void switch_current_range(struct demux_internal *in,
 
         // Exclude weird corner cases that break resuming (keep valid cached ranges
         // on unseekable/HLS/DASH streams that clear filepos).
-        if (in->d_thread->seekable && old->seek_start == MP_NOPTS_VALUE) {
+        if (in->d_thread->seekable) {
             for (int n = 0; n < in->num_streams; n++) {
                 struct demux_stream *ds = in->streams[n]->ds;
                 if (ds->selected && !(ds->global_correct_dts ||
@@ -3993,10 +3974,16 @@ static struct demux_cached_range *find_cache_seek_range(struct demux_internal *i
     int lookup_flags = *flags;
     if (lookup_flags & SEEK_FACTOR) {
         if (in->duration > 0) {
-            double st = in->d_thread->start_time != MP_NOPTS_VALUE
-                            ? in->d_thread->start_time
-                            : 0.0;
-            lookup_pts = st + lookup_pts * in->duration - in->ts_offset;
+            if (in->ts_offset != 0) {
+                // ts_offset == -start_time when start-time rebasing is active;
+                // subtracting ts_offset converts 0..duration to raw cached PTS.
+                lookup_pts = lookup_pts * in->duration - in->ts_offset;
+            } else {
+                double st = in->d_thread->start_time != MP_NOPTS_VALUE
+                                ? in->d_thread->start_time
+                                : 0.0;
+                lookup_pts = st + lookup_pts * in->duration;
+            }
             lookup_flags &= ~(unsigned)SEEK_FACTOR;
         } else if (!in->d_thread->seekable) {
             double min_s = MP_NOPTS_VALUE, max_e = MP_NOPTS_VALUE;

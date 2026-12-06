@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE, REFERER, USER_AGENT};
@@ -90,7 +90,57 @@ pub fn shared_runtime() -> &'static Runtime {
     })
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ClientKey {
+    user_agent: String,
+    referer: Option<String>,
+    custom_headers: Option<String>,
+    http_proxy: Option<String>,
+    connect_timeout_ms: u64,
+    stall_timeout_ms: u64,
+    tls_verify: bool,
+    cookie_header: Option<String>,
+    enable_http3: bool,
+}
+
+static CLIENT_POOL: OnceLock<Mutex<Vec<(ClientKey, Client)>>> = OnceLock::new();
+const MAX_CACHED_CLIENTS: usize = 16;
+
 pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
+    let connect_secs = if cfg.timeout_secs > 0.1 {
+        cfg.timeout_secs.min(10.0)
+    } else {
+        10.0
+    };
+    let stall_secs = if cfg.stall_timeout_secs > 0.1 {
+        cfg.stall_timeout_secs
+    } else {
+        8.0
+    };
+
+    let key = ClientKey {
+        user_agent: cfg.user_agent.clone(),
+        referer: cfg.referer.clone(),
+        custom_headers: cfg.custom_headers.clone(),
+        http_proxy: cfg.http_proxy.clone(),
+        connect_timeout_ms: (connect_secs * 1000.0).round() as u64,
+        stall_timeout_ms: (stall_secs * 1000.0).round() as u64,
+        tls_verify: cfg.tls_verify,
+        cookie_header: cfg.cookie_header.clone(),
+        enable_http3: cfg.enable_http3,
+    };
+
+    let pool = CLIENT_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some(client) = pool
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == &key)
+        .map(|(_, c)| c.clone())
+    {
+        return Ok(client);
+    }
+
     let mut headers = HeaderMap::new();
     if let Ok(ua) = HeaderValue::from_str(&cfg.user_agent) {
         headers.insert(USER_AGENT, ua);
@@ -124,17 +174,6 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         }
     }
 
-    let connect_secs = if cfg.timeout_secs > 0.1 {
-        cfg.timeout_secs.min(10.0)
-    } else {
-        10.0
-    };
-    let stall_secs = if cfg.stall_timeout_secs > 0.1 {
-        cfg.stall_timeout_secs
-    } else {
-        8.0
-    };
-
     // IMPORTANT: Use read_timeout (per-read idle stall watchdog) instead of total .timeout(),
     // which previously killed long-lived progressive (200 OK) streams after 15 seconds.
     let mut builder = Client::builder()
@@ -163,7 +202,17 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         }
     }
 
-    builder
+    let client = builder
         .build()
-        .map_err(|e| format!("Failed to build reqwest client: {e}"))
+        .map_err(|e| format!("Failed to build reqwest client: {e}"))?;
+
+    let mut guard = pool.lock().unwrap();
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| k == &key) {
+        return Ok(existing.clone());
+    }
+    if guard.len() >= MAX_CACHED_CLIENTS {
+        guard.remove(0);
+    }
+    guard.push((key, client.clone()));
+    Ok(client)
 }

@@ -191,6 +191,16 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
+/// RFC 9110 §13.1.5 forbids weak ETags (`W/"..."`) in `If-Range`; servers reject
+/// them and fall back to `200 OK` full responses.
+fn strong_etag_only(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
@@ -709,6 +719,21 @@ impl FastHttpStream {
             }
         }
 
+        if matches!(
+            resp.status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+                | StatusCode::BAD_REQUEST
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            resp = shared_runtime().block_on(async {
+                client
+                    .get(&active_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("HTTP GET (no-range fallback) {active_url} failed: {e}"))
+            })?;
+        }
+
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("HTTP error status {status} opening {active_url}"));
@@ -724,7 +749,7 @@ impl FastHttpStream {
             .headers()
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string());
+            .and_then(strong_etag_only);
 
         let total_from_range = if status == StatusCode::PARTIAL_CONTENT {
             resp.headers()

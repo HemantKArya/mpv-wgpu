@@ -430,7 +430,7 @@ static void handle_new_frame(struct MPContext *mpctx)
         frame_time = pts - mpctx->video_pts;
         bool is_net = mpctx->demuxer &&
                       (mpctx->demuxer->is_network || mpctx->demuxer->is_streaming);
-        double tolerance = (mpctx->demuxer->ts_resets_possible || is_net) &&
+        double tolerance = mpctx->demuxer->ts_resets_possible &&
                            !is_sparse ? 5.0 : 1e4;
         if (frame_time <= 0 || frame_time >= tolerance) {
             // Assume a discontinuity.

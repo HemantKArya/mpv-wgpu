@@ -390,6 +390,9 @@ impl AbrStream {
                         }
                     }
                     variants.retain(|v| !v.segments.is_empty());
+                    if variants.iter().any(|v| v.width > 0 || v.height > 0) {
+                        variants.retain(|v| v.width > 0 || v.height > 0);
+                    }
                     if variants.is_empty() {
                         return Err("HLS master contained no playable media segments".to_string());
                     }

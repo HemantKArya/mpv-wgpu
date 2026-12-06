@@ -883,3 +883,227 @@ fn test_abr_seek_time_and_variant_metadata() {
     expected.extend_from_slice(&seg3);
     assert_eq!(tail, expected);
 }
+
+#[test]
+fn test_weak_etag_not_sent_in_if_range() {
+    let payload = Arc::new(make_deterministic_payload(64 * 1024));
+    let saw_if_range = Arc::new(AtomicU32::new(0));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    let if_range_hits = Arc::clone(&saw_if_range);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let data = Arc::clone(&data);
+            let if_range_hits = Arc::clone(&if_range_hits);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut range_line: Option<String> = None;
+                    let mut has_if_range = false;
+                    for line in req.lines() {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.starts_with("range:") {
+                            range_line = Some(line[6..].trim().to_string());
+                        } else if lower.starts_with("if-range:") {
+                            has_if_range = true;
+                        }
+                    }
+
+                    if has_if_range {
+                        if_range_hits.fetch_add(1, Ordering::Relaxed);
+                        // Simulate spec-strict CDN rejecting weak ETag in If-Range with 200 OK
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                        continue;
+                    }
+
+                    if let Some(rl) = range_line {
+                        let spec = rl.trim_start_matches("bytes=");
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            data.len() - 1
+                        } else {
+                            e_str.parse().unwrap_or(data.len() - 1).min(data.len() - 1)
+                        };
+                        let slice = &data[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: W/\"weak-123\"\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || sock.write_all(slice).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        chunk_size: 16 * 1024,
+        concurrency: 2,
+        prefetch_tail: false,
+        disk_cache_mode: mpv_net::DiskCacheMode::Off,
+        ..Default::default()
+    };
+    let s = FastHttpStream::open(&format!("http://{addr}/weak.mp4"), cfg).unwrap();
+    let mut got = vec![0u8; payload.len()];
+    let mut off = 0;
+    while off < got.len() {
+        let n = s.read(&mut got[off..]).unwrap();
+        assert!(n > 0);
+        off += n;
+    }
+    assert_eq!(got, *payload);
+    assert_eq!(saw_if_range.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_416_range_rejected_falls_back_to_progressive() {
+    let payload = Arc::new(make_deterministic_payload(40 * 1024));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_range = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                    if has_range {
+                        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n";
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || sock.write_all(&data).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        chunk_size: 16 * 1024,
+        prefetch_tail: false,
+        disk_cache_mode: mpv_net::DiskCacheMode::Off,
+        ..Default::default()
+    };
+    let s = FastHttpStream::open(&format!("http://{addr}/no-range.mp4"), cfg).unwrap();
+    assert!(!s.is_seekable());
+    let mut got = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = s.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, *payload);
+}
+
+#[test]
+fn test_http_client_pool_reuse() {
+    let payload = Arc::new(make_deterministic_payload(4096));
+    let accepts = Arc::new(AtomicU32::new(0));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let data = Arc::clone(&payload);
+    let accept_count = Arc::clone(&accepts);
+    shared_runtime().spawn(async move {
+        let l = TcpListener::from_std(std_listener).unwrap();
+        while let Ok((mut sock, _)) = l.accept().await {
+            accept_count.fetch_add(1, Ordering::Relaxed);
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                        data.len() - 1,
+                        data.len(),
+                        data.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || sock.write_all(&data).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NetClientConfig {
+        user_agent: "mpv-net-pool-reuse-test/1.0".to_string(),
+        chunk_size: 8192,
+        concurrency: 1,
+        prefetch_tail: false,
+        disk_cache_mode: mpv_net::DiskCacheMode::Off,
+        ..Default::default()
+    };
+
+    for _ in 0..2 {
+        let s = FastHttpStream::open(&format!("http://{addr}/seg.ts"), cfg.clone()).unwrap();
+        let mut got = vec![0u8; payload.len()];
+        let mut off = 0;
+        while off < got.len() {
+            let n = s.read(&mut got[off..]).unwrap();
+            assert!(n > 0);
+            off += n;
+        }
+        assert_eq!(got, *payload);
+        drop(s);
+    }
+
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+}

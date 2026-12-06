@@ -117,18 +117,87 @@ static bool is_manifest_url(const char *url)
            bstr_case_endswith(path, bstr0(".mpd"));
 }
 
-static char *extract_cookie_header(void *ta_parent, struct mpv_global *global,
-                                   struct mp_log *log,
-                                   struct mp_network_opts *net_opts)
+static void parse_http_url_parts(const char *url, bool *out_https,
+                                 bstr *out_host, bstr *out_path)
 {
-    if (!net_opts || !net_opts->cookies_enabled)
-        return NULL;
-    char *file = net_opts->cookies_file;
-    if (file && file[0])
-        file = mp_get_user_path(ta_parent, global, file);
-    char *raw = cookies_lavf(ta_parent, global, log, file);
+    *out_https = false;
+    *out_host = (bstr){0};
+    *out_path = bstr0("/");
+    if (!url || !url[0])
+        return;
+
+    bstr u = bstr0(url);
+    bstr scheme = {0}, rest = u;
+    if (bstr_split_tok(u, "://", &scheme, &rest)) {
+        *out_https = bstrcasecmp(scheme, bstr0("https")) == 0;
+    }
+    bstr authority = rest;
+    bstr path = bstr0("/");
+    int slash = bstrchr(rest, '/');
+    if (slash >= 0) {
+        authority = bstr_splice(rest, 0, slash);
+        path = bstr_cut(rest, slash);
+    }
+    int at = bstrrchr(authority, '@');
+    if (at >= 0)
+        authority = bstr_cut(authority, at + 1);
+    if (authority.len > 0 && authority.start[0] == '[') {
+        int close = bstrchr(authority, ']');
+        if (close > 0)
+            authority = bstr_splice(authority, 1, close);
+    } else {
+        int colon = bstrchr(authority, ':');
+        if (colon >= 0)
+            authority = bstr_splice(authority, 0, colon);
+    }
+    bstr clean_path = path;
+    bstr_split_tok(clean_path, "?", &clean_path, &(bstr){0});
+    bstr_split_tok(clean_path, "#", &clean_path, &(bstr){0});
+    if (clean_path.len > 0)
+        *out_path = clean_path;
+    *out_host = authority;
+}
+
+static bool cookie_domain_matches(bstr host, bstr domain)
+{
+    if (domain.len == 0)
+        return true;
+    if (domain.start[0] == '.')
+        domain = bstr_cut(domain, 1);
+    if (domain.len == 0 || host.len < domain.len)
+        return false;
+    if (bstrcasecmp(host, domain) == 0)
+        return true;
+    size_t off = host.len - domain.len;
+    if (host.start[off - 1] != '.')
+        return false;
+    return bstrcasecmp(bstr_cut(host, (int)off), domain) == 0;
+}
+
+static bool cookie_path_matches(bstr req_path, bstr cpath)
+{
+    if (cpath.len == 0)
+        return true;
+    if (!bstr_startswith(req_path, cpath))
+        return false;
+    if (req_path.len == cpath.len)
+        return true;
+    if (cpath.start[cpath.len - 1] == '/')
+        return true;
+    return req_path.start[cpath.len] == '/';
+}
+
+// Convert cookies_lavf() / AVIO cookie lines ("name=val; path=/; domain=...; secure")
+// into a valid RFC 6265 Cookie request header containing only matching "name=val" pairs.
+static char *format_cookie_header_for_url(void *ta_parent, const char *raw,
+                                          const char *url)
+{
     if (!raw || !raw[0])
         return NULL;
+
+    bool is_https = false;
+    bstr host = {0}, req_path = {0};
+    parse_http_url_parts(url, &is_https, &host, &req_path);
 
     char *joined = talloc_strdup(ta_parent, "");
     bstr rest = bstr0(raw);
@@ -137,12 +206,68 @@ static char *extract_cookie_header(void *ta_parent, struct mpv_global *global,
         line = bstr_strip(line);
         if (bstr_case_startswith(line, bstr0("Cookie:")))
             line = bstr_strip(bstr_cut(line, 7));
-        if (line.len > 0) {
-            joined = talloc_asprintf_append(joined, "%s%.*s",
-                                            joined[0] ? "; " : "", BSTR_P(line));
+        if (line.len == 0)
+            continue;
+
+        bstr pair = {0}, attrs = {0};
+        if (!bstr_split_tok(line, ";", &pair, &attrs)) {
+            pair = line;
+            attrs = (bstr){0};
         }
+        pair = bstr_strip(pair);
+        if (pair.len == 0 || bstrchr(pair, '=') < 0)
+            continue;
+
+        bstr domain = {0}, cpath = {0};
+        bool secure = false;
+        while (attrs.len > 0) {
+            bstr tok = {0};
+            if (!bstr_split_tok(attrs, ";", &tok, &attrs)) {
+                tok = attrs;
+                attrs = (bstr){0};
+            }
+            tok = bstr_strip(tok);
+            if (bstrcasecmp(tok, bstr0("secure")) == 0) {
+                secure = true;
+            } else {
+                bstr k = {0}, v = {0};
+                if (bstr_split_tok(tok, "=", &k, &v)) {
+                    k = bstr_strip(k);
+                    v = bstr_strip(v);
+                    if (bstrcasecmp(k, bstr0("domain")) == 0) {
+                        domain = v;
+                    } else if (bstrcasecmp(k, bstr0("path")) == 0) {
+                        cpath = v;
+                    }
+                }
+            }
+        }
+
+        if (secure && !is_https)
+            continue;
+        if (host.len > 0 && domain.len > 0 && !cookie_domain_matches(host, domain))
+            continue;
+        if (cpath.len > 0 && !cookie_path_matches(req_path, cpath))
+            continue;
+
+        joined = talloc_asprintf_append(joined, "%s%.*s",
+                                        joined[0] ? "; " : "", BSTR_P(pair));
     }
     return joined[0] ? joined : NULL;
+}
+
+static char *extract_cookie_header(void *ta_parent, struct mpv_global *global,
+                                   struct mp_log *log,
+                                   struct mp_network_opts *net_opts,
+                                   const char *url)
+{
+    if (!net_opts || !net_opts->cookies_enabled)
+        return NULL;
+    char *file = net_opts->cookies_file;
+    if (file && file[0])
+        file = mp_get_user_path(ta_parent, global, file);
+    char *raw = cookies_lavf(ta_parent, global, log, file);
+    return format_cookie_header_for_url(ta_parent, raw, url);
 }
 
 static void on_cancel(void *ctx)
@@ -355,7 +480,7 @@ static int open_f(struct stream *s)
                                                   net_opts->http_header_fields[n]);
         }
     }
-    char *cookie_hdr = extract_cookie_header(tmp, s->global, s->log, net_opts);
+    char *cookie_hdr = extract_cookie_header(tmp, s->global, s->log, net_opts, s->url);
 
     MpvNetOpenOpts open_opts = {
         .url = s->url,
@@ -437,7 +562,6 @@ static int open_f(struct stream *s)
 
     s->streaming = true;
     s->is_network = true;
-    s->fast_skip = true;
     s->fill_buffer = fill_buffer;
     s->control = control_f;
     s->close = close_f;
@@ -461,6 +585,7 @@ struct fasthttp_avio_cookie {
     MpvNetStream *net;
     AVIOContext *transport;
     struct mp_cancel *cancel;
+    struct mp_cancel *slave_cancel;
     int64_t pos;
     int64_t size;
 };
@@ -493,6 +618,13 @@ static bool is_proto_allowed(struct mp_log *log, bstr proto,
     return true;
 }
 
+static void on_avio_cancel(void *ctx)
+{
+    struct fasthttp_avio_cookie *c = ctx;
+    if (c->net)
+        mpv_net_stream_cancel(c->net);
+}
+
 static int avio_read_cb(void *opaque, uint8_t *buf, int buf_size)
 {
     struct fasthttp_avio_cookie *c = opaque;
@@ -503,6 +635,8 @@ static int avio_read_cb(void *opaque, uint8_t *buf, int buf_size)
         c->pos += r;
         return (int)r;
     }
+    if (c->cancel && mp_cancel_test(c->cancel))
+        return AVERROR_EXIT;
     if (r == 0)
         return AVERROR_EOF;
     return AVERROR(EIO);
@@ -545,6 +679,8 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
 {
     if (flags & AVIO_FLAG_WRITE)
         return AVERROR(ENOSYS);
+    if (demuxer->cancel && mp_cancel_test(demuxer->cancel))
+        return AVERROR_EXIT;
 
     bstr proto = mp_split_proto(bstr0(url), NULL);
     if (!bstr_equals0(proto, "http") && !bstr_equals0(proto, "https"))
@@ -594,7 +730,7 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
                                                   net_opts->http_header_fields[n]);
         }
     }
-    char *cookie_hdr = extract_cookie_header(tmp, demuxer->global, demuxer->log, net_opts);
+    char *cookie_hdr = extract_cookie_header(tmp, demuxer->global, demuxer->log, net_opts, url);
 
     if (options && *options) {
         AVDictionaryEntry *e;
@@ -605,7 +741,7 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         if ((e = av_dict_get(*options, "headers", NULL, 0)) && e->value && e->value[0])
             cust_headers = talloc_asprintf_append(cust_headers, "%s", e->value);
         if ((e = av_dict_get(*options, "cookies", NULL, 0)) && e->value && e->value[0])
-            cookie_hdr = talloc_strdup(tmp, e->value);
+            cookie_hdr = format_cookie_header_for_url(tmp, e->value, url);
     }
 
     MpvNetOpenOpts open_opts = {
@@ -633,6 +769,10 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
     talloc_free(net_opts);
     if (!ns)
         return AVERROR(EIO);
+    if (demuxer->cancel && mp_cancel_test(demuxer->cancel)) {
+        mpv_net_stream_close(ns);
+        return AVERROR_EXIT;
+    }
 
     if (start_offset > 0 && mpv_net_stream_seek(ns, (uint64_t)start_offset) < 0) {
         mpv_net_stream_close(ns);
@@ -660,6 +800,11 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         return AVERROR(ENOMEM);
     }
     pb->seekable = mpv_net_stream_is_seekable(ns) ? AVIO_SEEKABLE_NORMAL : 0;
+    if (demuxer->cancel) {
+        c->slave_cancel = mp_cancel_new(c);
+        mp_cancel_set_cb(c->slave_cancel, on_avio_cancel, c);
+        mp_cancel_set_parent(c->slave_cancel, demuxer->cancel);
+    }
 
     *pb_out = pb;
     *cookie_out = c;
@@ -673,6 +818,10 @@ static void close_nested_transport(AVIOContext *pb, struct fasthttp_avio_cookie 
         avio_context_free(&pb);
     }
     if (c) {
+        if (c->slave_cancel) {
+            mp_cancel_set_parent(c->slave_cancel, NULL);
+            TA_FREEP(&c->slave_cancel);
+        }
         if (c->net) {
             mpv_net_stream_cancel(c->net);
             mpv_net_stream_close(c->net);
@@ -692,6 +841,8 @@ int mp_fasthttp_avio_open(struct demuxer *demuxer, AVIOContext **pb_out,
 
     if (!url || (flags & AVIO_FLAG_WRITE))
         return AVERROR(ENOSYS);
+    if (demuxer->cancel && mp_cancel_test(demuxer->cancel))
+        return AVERROR_EXIT;
 
     if (options && *options) {
         AVDictionaryEntry *e;

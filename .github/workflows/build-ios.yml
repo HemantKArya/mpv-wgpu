@@ -156,6 +156,7 @@ jobs:
             --disable-programs \
             --enable-videotoolbox \
             --enable-audiotoolbox \
+            --enable-securetransport \
             --extra-cflags="$COMMON_FLAGS" \
             --extra-ldflags="$COMMON_FLAGS"
           make -j"$(sysctl -n hw.ncpu)"

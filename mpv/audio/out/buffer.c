@@ -51,6 +51,7 @@ struct buffer_state {
     MpvAudioScratch *convert_scratch;
     MpvAudioRing *rt_ring;
     atomic_bool rt_active;
+    atomic_int rt_in_flight;
     atomic_int_fast64_t rt_end_time_ns;
 
     // Immutable.
@@ -95,6 +96,13 @@ static void sync_rt_fastpath_locked(struct ao *ao)
     bool eligible = p->rt_ring && !ao->driver->write && ao->num_planes == 1 &&
                     p->playing && !p->paused && !ao->stream_silence;
     atomic_store_explicit(&p->rt_active, eligible, memory_order_release);
+}
+
+static void quiesce_rt_fastpath_locked(struct buffer_state *p)
+{
+    atomic_store_explicit(&p->rt_active, false, memory_order_release);
+    while (atomic_load_explicit(&p->rt_in_flight, memory_order_acquire) > 0)
+        mp_sleep_ns(MP_TIME_US_TO_NS(100));
 }
 
 // called locked; pre-fills the SPSC staging ring from p->pending/queue so the RT
@@ -274,29 +282,37 @@ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, b
     struct buffer_state *p = ao->buffer_state;
 
     // Wait-free RT fast path for pull AOs when staging ring can satisfy the full request
-    if (data && samples > 0 && ao->num_planes == 1 && ao->sstride > 0 &&
-        atomic_load_explicit(&p->rt_active, memory_order_acquire))
-    {
-        size_t need_bytes = (size_t)samples * (size_t)ao->sstride;
-        if (mpv_audio_ring_available_read(p->rt_ring) >= need_bytes) {
-            size_t got = mpv_audio_ring_pop(p->rt_ring, (uint8_t *)data[0], need_bytes);
-            int got_samples = (int)(got / (size_t)ao->sstride);
-            if (got_samples == samples) {
-                atomic_store_explicit(&p->rt_end_time_ns, out_time_ns, memory_order_release);
+    if (data && samples > 0 && ao->num_planes == 1 && ao->sstride > 0) {
+        atomic_fetch_add_explicit(&p->rt_in_flight, 1, memory_order_acq_rel);
+        if (atomic_load_explicit(&p->rt_active, memory_order_acquire)) {
+            size_t need_bytes = (size_t)samples * (size_t)ao->sstride;
+            if (mpv_audio_ring_available_read(p->rt_ring) >= need_bytes) {
+                size_t got = mpv_audio_ring_pop(p->rt_ring, (uint8_t *)data[0], need_bytes);
+                bool need_refill_wakeup =
+                    mpv_audio_ring_available_read(p->rt_ring) < need_bytes * 2;
+                atomic_fetch_sub_explicit(&p->rt_in_flight, 1, memory_order_release);
+
+                int got_samples = (int)(got / (size_t)ao->sstride);
+                if (got_samples == samples) {
+                    atomic_store_explicit(&p->rt_end_time_ns, out_time_ns, memory_order_release);
+                    ao_post_process_data(ao, data, got_samples);
+                    if (eof)
+                        *eof = false;
+                    if (need_refill_wakeup && ao->wakeup_cb)
+                        ao->wakeup_cb(ao->wakeup_ctx);
+                    return got_samples;
+                }
+                // Partial pop (edge race with reset): fall through into locked path for remainder
+                void *rem_data[MP_NUM_CHANNELS] = {
+                    (char *)data[0] + got_samples * ao->sstride
+                };
+                int rem = ao_read_data(ao, rem_data, samples - got_samples,
+                                       out_time_ns, eof, pad_silence, blocking);
                 ao_post_process_data(ao, data, got_samples);
-                if (eof)
-                    *eof = false;
-                return got_samples;
+                return got_samples + rem;
             }
-            // Partial pop (edge race with reset): fall through into locked path for remainder
-            void *rem_data[MP_NUM_CHANNELS] = {
-                (char *)data[0] + got_samples * ao->sstride
-            };
-            int rem = ao_read_data(ao, rem_data, samples - got_samples,
-                                   out_time_ns, eof, pad_silence, blocking);
-            ao_post_process_data(ao, data, got_samples);
-            return got_samples + rem;
         }
+        atomic_fetch_sub_explicit(&p->rt_in_flight, 1, memory_order_release);
     }
 
     if (blocking) {
@@ -420,7 +436,7 @@ void ao_reset(struct ao *ao)
 
     mp_mutex_lock(&p->lock);
 
-    atomic_store_explicit(&p->rt_active, false, memory_order_release);
+    quiesce_rt_fastpath_locked(p);
     if (p->rt_ring)
         mpv_audio_ring_clear(p->rt_ring);
 
@@ -645,7 +661,7 @@ void ao_uninit(struct ao *ao)
         ao->driver->uninit(ao);
 
     if (p) {
-        atomic_store_explicit(&p->rt_active, false, memory_order_release);
+        quiesce_rt_fastpath_locked(p);
         talloc_free(p->filter_root);
         talloc_free(p->queue);
         talloc_free(p->pending);
@@ -693,6 +709,7 @@ bool init_buffer_post(struct ao *ao)
         p->rt_ring = mpv_audio_ring_create(ring_bytes);
     }
     atomic_init(&p->rt_active, false);
+    atomic_init(&p->rt_in_flight, 0);
     atomic_init(&p->rt_end_time_ns, 0);
 
     p->queue = mp_async_queue_create();
