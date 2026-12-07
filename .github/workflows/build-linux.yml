@@ -56,13 +56,16 @@ jobs:
         run: |
           meson setup mpv/build mpv \
             --buildtype=release \
+            -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
             -Djavascript=enabled \
-            -Dmanpage-build=disabled
+            -Dmanpage-build=disabled \
+            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs
 

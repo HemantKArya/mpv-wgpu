@@ -87,13 +87,16 @@ jobs:
         run: |
           meson setup mpv/build mpv \
             --buildtype=release \
+            -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
             -Djavascript=enabled \
-            -Dmanpage-build=disabled
+            -Dmanpage-build=disabled \
+            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
 
       - name: Run meson tests
@@ -157,13 +160,16 @@ jobs:
           PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig" \
           meson setup mpv/build mpv \
             --buildtype=release \
+            -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
             -Djavascript=enabled \
-            -Dmanpage-build=disabled
+            -Dmanpage-build=disabled \
+            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
 
       - name: Run meson tests
@@ -251,13 +257,16 @@ jobs:
         run: |
           meson setup mpv/build mpv \
             --buildtype=release \
+            -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
             -Djavascript=enabled \
-            -Dmanpage-build=disabled
+            -Dmanpage-build=disabled \
+            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
 
       - name: Run meson tests
@@ -272,6 +281,7 @@ jobs:
             --out-dir bundle-dlls \
             --mingw-prefix "${MINGW_PREFIX:-/${{ matrix.msys }}}" \
             mpv/build/libmpv-2.dll mpv/build/mpv.exe
+          llvm-strip --strip-unneeded bundle-dlls/*.dll || true
           python3 scripts/generate-windows-implib.py \
             --dll mpv/build/libmpv-2.dll \
             --def-out mpv/build/mpv.def \

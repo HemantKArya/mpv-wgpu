@@ -51,6 +51,7 @@ fi
 
 install_name_tool -id '@rpath/libmpv.2.dylib' "$BUILD_DIR/libmpv.2.dylib"
 rm -f "$OUT_DIR"/libmpv*.dylib
+strip -x "$OUT_DIR"/*.dylib || true
 
 # Sync bundled CLI and dylibs into mpv.app bundle if generated.
 if [ -d "$BUILD_DIR/mpv.app" ]; then
