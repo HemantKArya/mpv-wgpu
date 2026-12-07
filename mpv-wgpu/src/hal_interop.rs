@@ -132,7 +132,7 @@ fn import_ahb_vulkan(
     None
 }
 
-#[cfg(all(feature = "zero-copy", unix, not(target_vendor = "apple")))]
+#[cfg(all(feature = "zero-copy", target_os = "linux"))]
 fn import_dmabuf_vulkan(
     device: &Device,
     zc: &MpvWgpuZeroCopyDesc,
@@ -213,7 +213,7 @@ fn import_dmabuf_vulkan(
     Some(tex)
 }
 
-#[cfg(all(feature = "zero-copy", any(not(unix), target_vendor = "apple")))]
+#[cfg(all(feature = "zero-copy", not(target_os = "linux")))]
 fn import_dmabuf_vulkan(
     _device: &Device,
     _zc: &MpvWgpuZeroCopyDesc,
@@ -225,7 +225,7 @@ fn import_dmabuf_vulkan(
     None
 }
 
-#[cfg(all(feature = "zero-copy", unix, not(target_vendor = "apple")))]
+#[cfg(all(feature = "zero-copy", target_os = "linux"))]
 unsafe fn libc_dup(fd: i32) -> i32 {
     extern "C" {
         fn dup(oldfd: i32) -> i32;

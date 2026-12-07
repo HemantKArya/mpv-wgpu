@@ -28,6 +28,7 @@
 #include "common/common.h"
 #include "common/msg.h"
 #include "demux/demux.h"
+#include "misc/bstr.h"
 #include "mpv_net.h"
 #include "mpv_talloc.h"
 #include "options/m_config.h"
@@ -232,8 +233,9 @@ static bool is_http_or_https(const char *s)
 {
     if (!s)
         return false;
-    return strncasecmp(s, "http://", 7) == 0 ||
-           strncasecmp(s, "https://", 8) == 0;
+    bstr b = bstr0(s);
+    return bstr_case_startswith(b, bstr0("http://")) ||
+           bstr_case_startswith(b, bstr0("https://"));
 }
 
 static bool has_unsupported_scheme(const char *s)
@@ -243,7 +245,7 @@ static bool has_unsupported_scheme(const char *s)
     if (is_http_or_https(s))
         return false;
     // Allow file:// or plain local paths; skip synthetic/pseudo protocols
-    if (strncasecmp(s, "file://", 7) == 0)
+    if (bstr_case_startswith(bstr0(s), bstr0("file://")))
         return false;
     const char *sep = strstr(s, "://");
     return sep != NULL;
@@ -253,18 +255,11 @@ static bool is_manifest_path(const char *url)
 {
     if (!url)
         return false;
-    const char *q = strchr(url, '?');
-    const char *h = strchr(url, '#');
-    size_t len = strlen(url);
-    if (q && (size_t)(q - url) < len)
-        len = (size_t)(q - url);
-    if (h && (size_t)(h - url) < len)
-        len = (size_t)(h - url);
-    if (len >= 5 && strncasecmp(url + len - 5, ".m3u8", 5) == 0)
-        return true;
-    if (len >= 4 && strncasecmp(url + len - 4, ".mpd", 4) == 0)
-        return true;
-    return false;
+    bstr path = bstr0(url);
+    bstr_split_tok(path, "?", &path, &(bstr){0});
+    bstr_split_tok(path, "#", &path, &(bstr){0});
+    return bstr_case_endswith(path, bstr0(".m3u8")) ||
+           bstr_case_endswith(path, bstr0(".mpd"));
 }
 
 static void net_opts_snapshot_free(struct net_opts_snapshot *n)
@@ -1074,7 +1069,7 @@ static bool worker_ensure_tier3_open(struct seek_preview_ctx *sp,
         sp->tier3_avio = pb;
         fmt->pb = pb;
         open_path = NULL;
-    } else if (strncasecmp(job->media_url, "file://", 7) == 0) {
+    } else if (bstr_case_startswith(bstr0(job->media_url), bstr0("file://"))) {
         open_path = job->media_url + 7;
     }
 
