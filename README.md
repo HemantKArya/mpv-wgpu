@@ -1,16 +1,17 @@
+<div align="center">
+
 # mpv-wgpu
 
-[![GitHub](https://img.shields.io/badge/GitHub-HemantKArya%2Fmpv--wgpu-181717?logo=github)](https://github.com/HemantKArya/mpv-wgpu)
-[![CI](https://img.shields.io/github/actions/workflow/status/HemantKArya/mpv-wgpu/ci.yml?label=CI&logo=githubactions)](https://github.com/HemantKArya/mpv-wgpu/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/Rust-2021%20Workspace-orange?logo=rust)](Cargo.toml)
-[![C11](https://img.shields.io/badge/Core-C11%20libmpv-blue?logo=c)](mpv/)
-[![wgpu](https://img.shields.io/badge/GPU-wgpu%20(Vulkan%20%7C%20Metal%20%7C%20DX12%20%7C%20GLES)-7c3aed)](mpv-wgpu/)
-[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-2ea44f)](.github/workflows/)
-[![License](https://img.shields.io/badge/License-GPLv2%2B%20%2F%20MIT%20%2F%20Apache--2.0-lightgrey)](NOTICE.md)
+**Modernized `mpv` engine powered by a Rust + `wgpu` GPU renderer, HTTP/2+3 ABR streaming, built-in VPN/proxy support, and zero-subprocess seekbar previews.**
 
-**mpv-wgpu** is a modernized **mpv** multimedia engine combining `libmpv` / `FFmpeg` with a memory-safe **Rust + wgpu** GPU renderer, a high-throughput **HTTP/2+3 & ABR streaming engine**, **built-in VPN/proxy support**, and a **zero-subprocess 4-tier seekbar thumbnail preview pipeline**.
+[![CI](https://img.shields.io/github/actions/workflow/status/HemantKArya/mpv-wgpu/ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/HemantKArya/mpv-wgpu/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HemantKArya/mpv-wgpu?style=flat-square&logo=github&label=Release)](https://github.com/HemantKArya/mpv-wgpu/releases)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](.github/workflows/)
+[![License](https://img.shields.io/badge/License-GPLv2%2B%20%2F%20MIT%20%2F%20Apache--2.0-555?style=flat-square)](NOTICE.md)
 
-> **Repository:** <https://github.com/HemantKArya/mpv-wgpu>
+[API Reference](DOCS/API.md) · [Changelog](CHANGELOG.md) · [Notices](NOTICE.md) · [Report Bug](https://github.com/HemantKArya/mpv-wgpu/issues)
+
+</div>
 
 ---
 
@@ -75,6 +76,12 @@ mpv --proxy=http://127.0.0.1:8080 --no-proxy=localhost,127.0.0.1,.local https://
 
 ---
 
+## API & Options Reference
+
+For the full list of new CLI options, JSON IPC commands (`seek-preview-show`, `seek-preview-hide`, `seek-preview-storyboard`, `network-update-url`), runtime properties (`seek-preview-active`, `seek-preview-source`, `network-stats`, `abr-variant`), `libmpv` wgpu render API (`render_wgpu.h`), and `mpv-net` C FFI (`mpv_net.h`), see **[DOCS/API.md](DOCS/API.md)**.
+
+---
+
 ## Building & Testing
 
 ### 1. Clone the Repository
@@ -98,8 +105,18 @@ meson test -C mpv/build --print-errorlogs
 
 ---
 
+### 4. Android SDK Integration (`libmpv-android-*.tar.gz`)
+
+Prebuilt Android shared libraries (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` with 16 KB page alignment, MediaCodec, AAudio/AudioTrack/OpenSLES, `vo_wgpu`, `mpv-net`, and `--seek-preview`) are published automatically on `main` nightly builds and tagged releases:
+
+- Extract `lib/libmpv.so` and `lib/libc++_shared.so` into your Android module's `src/main/jniLibs/<abi>/`.
+- Include C headers from `include/mpv/` (`client.h`, `render.h`, `render_wgpu.h`, `stream_cb.h`, `mpv_wgpu.h`, `mpv_net.h`).
+- Use `MPV_RENDER_API_TYPE_WGPU` with `surface_kind = 5` (Android `ANativeWindow`) from [`render_wgpu.h`](mpv/include/mpv/render_wgpu.h).
+
+---
+
 ## Licensing & Notices
 
-- **mpv core:** GPLv2+ by default (or LGPLv2.1+ when configured with `-Dgpl=false`).
-- **Rust modernization crates (`mpv-wgpu`, `mpv-net`, `mpv-audio`, `mpv-parse`, `mpv-cache`, `mpv-ipc`):** Dual-licensed under `MIT OR Apache-2.0`.
+- **mpv core:** [GPLv2+](LICENSE) by default (or [LGPLv2.1+](LICENSE.LGPL) when configured with `-Dgpl=false`).
+- **Rust modernization crates (`mpv-wgpu`, `mpv-net`, `mpv-audio`, `mpv-parse`, `mpv-cache`, `mpv-ipc`):** Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
 - See [NOTICE.md](NOTICE.md) and [CHANGELOG.md](CHANGELOG.md) for full third-party notices and release history.

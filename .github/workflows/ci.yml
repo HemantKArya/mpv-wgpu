@@ -315,9 +315,15 @@ jobs:
             dist/mpv-windows-${{ matrix.arch }}.*
           if-no-files-found: error
 
+  android:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    uses: ./.github/workflows/build-android.yml
+    with:
+      version: nightly
+
   publish-nightly:
     name: Publish Nightly Pre-release
-    needs: [rust-workspace, linux, macos, windows]
+    needs: [rust-workspace, linux, macos, windows, android]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-24.04
     steps:

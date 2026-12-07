@@ -5810,12 +5810,36 @@ Network
             Field2: value2
             Connection: close
 
-``--http-proxy=<proxy>``
-    URL of the HTTP/HTTPS proxy. If this is set, the ``http_proxy`` environment
-    is ignored. The ``no_proxy`` environment variable is still respected. This
-    option is silently ignored if it does not start with ``http://``. Proxies
-    are not used for https URLs. Setting this option does not try to make the
-    ytdl script use the proxy.
+``--http-proxy=<proxy>`` (aliases: ``--proxy``, ``--socks-proxy``)
+    URL of the HTTP/HTTPS or SOCKS proxy (``http://``, ``https://``,
+    ``socks4://``, ``socks4a://``, ``socks5://``, ``socks5h://``). Supports
+    ``user:pass@host:port`` authentication. Use ``socks5h://`` to resolve DNS
+    remotely through the proxy (refusing direct fallback on SOCKS errors). Use
+    ``none`` or ``direct`` to bypass environment proxy variables.
+
+``--no-proxy=<list>``
+    Comma-separated list of hostnames, domain suffixes, or CIDR ranges that
+    bypass the configured proxy (or ``""`` to disable ``NO_PROXY`` environment
+    inheritance).
+
+``--http-proxy-http1=<yes|no>``
+    Force HTTP/1.1 when tunneling through a proxy (default: no; automatic
+    HTTP/1.1 fallback also engages if a proxy rejects HTTP/2).
+
+``--seek-preview=<no|auto|local|cached|storyboard>``
+    Enable built-in zero-subprocess seekbar thumbnail previews (default: auto).
+
+``--seek-preview-size=<64..640>``
+    Maximum width/height in pixels for seekbar thumbnail previews (default: 240).
+
+``--seek-preview-cache=<8..512>``
+    Number of decoded BGRA preview tiles kept in the in-memory LRU cache
+    (default: 128).
+
+``--seek-preview-network=<no|auto|cached>``
+    Controls network preview fetches: ``auto`` allows storyboards and sparse
+    HTTP range previews when playback buffer is healthy, ``cached`` uses only
+    buffered demux packets, and ``no`` disables network previews (default: auto).
 
 ``--tls-ca-file=<filename>``
     Certificate authority database file for use with TLS. (Silently fails with
