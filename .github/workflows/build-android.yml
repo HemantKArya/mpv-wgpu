@@ -144,7 +144,7 @@ jobs:
           tar -xf "libass-${{ env.LIBASS_VERSION }}.tar.xz"
           meson setup "libass-${{ env.LIBASS_VERSION }}/build" "libass-${{ env.LIBASS_VERSION }}" \
             --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
-            -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled
+            -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled -Drequire-system-font-provider=false
           ninja -C "libass-${{ env.LIBASS_VERSION }}/build" install
 
           # ffmpeg (static, mediacodec + jni enabled)
@@ -198,8 +198,8 @@ jobs:
             -Drust-target=${{ matrix.rust_target }} \
             -Dcplayer=false \
             -Dlibmpv=true \
-            -Dandroid-media-ndk=enabled \
-            -Daaudio=enabled \
+            -Dandroid-media-ndk=auto \
+            -Daaudio=auto \
             -Daudiotrack=enabled \
             -Dopensles=enabled \
             -Diconv=disabled \
