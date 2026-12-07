@@ -185,9 +185,16 @@ jobs:
           PREFIX="$PWD/android-prefix/${{ matrix.abi }}"
 
           CC_BIN="$TC/${{ matrix.clang_triple }}${{ env.API_LEVEL }}-clang"
+          RUST_ENV_LOWER="$(echo "${{ matrix.rust_target }}" | tr '-' '_')"
           export "CARGO_TARGET_${{ matrix.cargo_env }}_LINKER=$CC_BIN"
-          export "CC_${{ matrix.cargo_env }}=$CC_BIN"
-          export "AR_${{ matrix.cargo_env }}=$TC/llvm-ar"
+          export "CARGO_TARGET_${{ matrix.cargo_env }}_AR=$TC/llvm-ar"
+          export "CC_${RUST_ENV_LOWER}=$CC_BIN"
+          export "AR_${RUST_ENV_LOWER}=$TC/llvm-ar"
+          export "RANLIB_${RUST_ENV_LOWER}=$TC/llvm-ranlib"
+          export TARGET_CC="$CC_BIN"
+          export TARGET_AR="$TC/llvm-ar"
+          export TARGET_RANLIB="$TC/llvm-ranlib"
+          export PATH="$TC:$PATH"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 
