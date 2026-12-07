@@ -79,38 +79,18 @@ jobs:
 
       - name: Strip binaries, collect runtime DLLs & generate MSVC import library
         run: |
+          set -euo pipefail
           llvm-strip --strip-unneeded mpv/build/libmpv-2.dll mpv/build/mpv.exe || true
           mkdir -p bundle-dlls
-          python3 - <<'PY'
-          import os, shutil, subprocess
-          prefix = os.environ.get("MINGW_PREFIX", "/clang64")
-          seen = set()
-          for target in ["mpv/build/libmpv-2.dll", "mpv/build/mpv.exe"]:
-              if not os.path.exists(target):
-                  continue
-              out = subprocess.check_output(["ldd", target], text=True)
-              for line in out.splitlines():
-                  parts = line.split("=>")
-                  if len(parts) < 2:
-                      continue
-                  path = parts[1].strip().split(" (")[0].strip()
-                  if path.lower().startswith(prefix.lower()) and path not in seen:
-                      seen.add(path)
-                      shutil.copy2(path, "bundle-dlls/")
-          PY
-          python3 - <<'PY' || true
-          import re, subprocess
-          out = subprocess.check_output(["llvm-readobj", "--coff-exports", "mpv/build/libmpv-2.dll"], text=True)
-          names = sorted(set(re.findall(r"Name:\s+(mpv_\w+)", out)))
-          if names:
-              with open("mpv/build/mpv.def", "w") as f:
-                  f.write("EXPORTS\n")
-                  for n in names:
-                      f.write(f"    {n}\n")
-          PY
-          if [ -f mpv/build/mpv.def ]; then
-            llvm-dlltool -m "${{ matrix.dlltool_arch }}" -d mpv/build/mpv.def -l mpv/build/mpv.lib || true
-          fi
+          python3 scripts/collect-windows-dlls.py \
+            --out-dir bundle-dlls \
+            --mingw-prefix "${MINGW_PREFIX:-/${{ matrix.msys }}}" \
+            mpv/build/libmpv-2.dll mpv/build/mpv.exe
+          python3 scripts/generate-windows-implib.py \
+            --dll mpv/build/libmpv-2.dll \
+            --def-out mpv/build/mpv.def \
+            --lib-out mpv/build/mpv.lib \
+            --dlltool-arch "${{ matrix.dlltool_arch }}"
 
       - name: Package & verify archives
         run: |

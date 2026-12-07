@@ -168,7 +168,7 @@ case "$PLATFORM" in
         cp -a "$BUNDLE_LIBS_DIR"/*.so* "$CLI_STAGING/lib/" 2>/dev/null || true
       fi
       rmdir "$CLI_STAGING/lib" 2>/dev/null || true
-      cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
+      [ -f "$STAGING/NOTICE.md" ] && cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN/../lib' "$CLI_STAGING/bin/mpv" 2>/dev/null || true
       fi
@@ -183,7 +183,7 @@ case "$PLATFORM" in
       [ -e "$f" ] && dlls+=("$f")
     done
     implibs=()
-    for f in "$BUILD_DIR"/libmpv*.dll.a "$BUILD_DIR"/mpv.lib "$BUILD_DIR"/libmpv.lib; do
+    for f in "$BUILD_DIR"/libmpv*.dll.a "$BUILD_DIR"/mpv.lib "$BUILD_DIR"/libmpv.lib "$BUILD_DIR"/libmpv-2.lib; do
       [ -e "$f" ] && implibs+=("$f")
     done
     if [ ${#dlls[@]} -eq 0 ]; then
@@ -205,7 +205,7 @@ case "$PLATFORM" in
         cp -p "$BUNDLE_LIBS_DIR"/*.dll "$CLI_STAGING/" 2>/dev/null || true
       fi
       cp -p "$MPV_DIR/etc"/mpv-*.bat "$CLI_STAGING/" 2>/dev/null || true
-      cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
+      [ -f "$STAGING/NOTICE.md" ] && cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v zip >/dev/null 2>&1; then
         (cd "$CLI_STAGING" && zip -qr "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.zip" .)
       elif command -v python3 >/dev/null 2>&1; then
@@ -257,7 +257,7 @@ PY
         fi
         rmdir "$CLI_STAGING/lib" 2>/dev/null || true
       fi
-      cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
+      [ -f "$STAGING/NOTICE.md" ] && cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       tar -czf "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.tar.gz" -C "$CLI_STAGING" .
     fi
     ;;

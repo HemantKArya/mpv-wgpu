@@ -87,12 +87,13 @@ fetch_archive() {
   local name="$1" dest_dir="$2"
   local archive="${name}.tar.gz"
   local url="${BASE_URL}/${archive}"
-  local tmp
-  tmp="$(mktemp "/tmp/${archive}.XXXXXX")"
+  local tmp_dir tmp
+  tmp_dir="$(mktemp -d)"
+  tmp="${tmp_dir}/${archive}"
 
   step "Downloading ${archive}..."
   if ! download "$url" "$tmp"; then
-    rm -f "$tmp"
+    rm -rf "$tmp_dir"
     err "Failed to download ${url}"
   fi
   verify_sha256 "$tmp" "$archive"
@@ -105,7 +106,7 @@ fetch_archive() {
   rm -rf "$dest_dir"
   mkdir -p "$dest_dir"
   tar -xzf "$tmp" -C "$dest_dir"
-  rm -f "$tmp"
+  rm -rf "$tmp_dir"
   echo "$VERSION" > "${dest_dir}/.version"
   info "${name} -> ${dest_dir}"
 }
@@ -150,11 +151,13 @@ case "$TARGET" in
     fetch_archive "libmpv-iossimulator-x86_64" "${OUT_DIR}/iossimulator/x86_64"
     ;;
   all)
-    "$0" android --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" $( [ "$VERIFY" = true ] && echo "--verify" )
-    "$0" linux   --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" $( [ "$VERIFY" = true ] && echo "--verify" )
-    "$0" windows --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" $( [ "$VERIFY" = true ] && echo "--verify" )
-    "$0" macos   --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" $( [ "$VERIFY" = true ] && echo "--verify" )
-    "$0" ios     --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" $( [ "$VERIFY" = true ] && echo "--verify" )
+    verify_args=()
+    [ "$VERIFY" = true ] && verify_args+=(--verify)
+    "$0" android --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" "${verify_args[@]}"
+    "$0" linux   --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" "${verify_args[@]}"
+    "$0" windows --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" "${verify_args[@]}"
+    "$0" macos   --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" "${verify_args[@]}"
+    "$0" ios     --repo "$REPO" --version "$VERSION" --out-dir "$OUT_DIR" "${verify_args[@]}"
     ;;
   *)
     err "Unknown platform target: $TARGET (use android|linux|windows|macos|ios|all)"

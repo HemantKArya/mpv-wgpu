@@ -65,7 +65,7 @@ jobs:
           key: ios-${{ matrix.platform }}-${{ matrix.arch }}
 
       - name: Install host build tools
-        run: brew install -q meson ninja pkgconf
+        run: brew install -q meson ninja pkgconf nasm
 
       - name: Cross-compile C dependencies (FFmpeg + libass stack)
         run: |

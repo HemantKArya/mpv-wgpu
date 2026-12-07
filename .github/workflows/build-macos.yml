@@ -59,14 +59,7 @@ jobs:
 
       - name: Bundle dylib dependencies & create macos bundle
         run: |
-          meson compile -C mpv/build macos-bundle || true
-          strip -x mpv/build/mpv mpv/build/libmpv.2.dylib || true
-          mkdir -p bundle-dylibs
-          cp -a mpv/build/libmpv*.dylib bundle-dylibs/
-          dylibbundler -of -cd -b -x mpv/build/libmpv.2.dylib -d bundle-dylibs -p '@loader_path' || true
-          dylibbundler -of -cd -b -x mpv/build/mpv -d bundle-dylibs -p '@executable_path/../lib' || true
-          install_name_tool -id '@rpath/libmpv.2.dylib' mpv/build/libmpv.2.dylib || true
-          rm -f bundle-dylibs/libmpv*.dylib
+          bash scripts/bundle-macos-dylibs.sh --build-dir mpv/build --out-dir bundle-dylibs
 
       - name: Package & verify archives
         run: |

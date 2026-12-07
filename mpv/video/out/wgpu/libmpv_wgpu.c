@@ -342,6 +342,21 @@ static void destroy(struct render_backend *ctx)
     }
 }
 
+#if defined(_WIN32)
+#  if defined(_MSC_VER)
+#    pragma comment(linker, "/export:mpv_wgpu_create")
+#    pragma comment(linker, "/export:mpv_wgpu_destroy")
+#    pragma comment(linker, "/export:mpv_wgpu_render")
+#    pragma comment(linker, "/export:mpv_wgpu_version")
+#    pragma comment(linker, "/export:mpv_net_version")
+#  else
+__asm__(
+    ".section .drectve,\"yn\"\n"
+    ".ascii \" -export:mpv_wgpu_create -export:mpv_wgpu_destroy -export:mpv_wgpu_render -export:mpv_wgpu_version -export:mpv_net_version \"\n"
+);
+#  endif
+#endif
+
 const struct render_backend_fns render_backend_wgpu = {
     .renderer = MPV_RENDER_API_TYPE_WGPU,
     .init = init,

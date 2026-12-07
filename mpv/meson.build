@@ -58,6 +58,15 @@ if host_machine.system() == 'windows'
             wgpu_sys_deps += wdep
         endif
     endforeach
+    if cc_wgpu.get_id() != 'msvc'
+        wgpu_sys_libs += [
+            '-Wl,-u,mpv_net_version',
+            '-Wl,-u,mpv_wgpu_version',
+            '-Wl,-u,mpv_wgpu_create',
+            '-Wl,-u,mpv_wgpu_destroy',
+            '-Wl,-u,mpv_wgpu_render',
+        ]
+    endif
 elif host_machine.system() == 'darwin'
     wgpu_sys_libs += ['-framework', 'Metal', '-framework', 'QuartzCore',
                       '-framework', 'CoreFoundation', '-framework', 'Foundation',

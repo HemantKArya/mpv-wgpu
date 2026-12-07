@@ -89,6 +89,36 @@ case "$PLATFORM_TYPE" in
 
     SO_COUNT=$(find "$TMPDIR/lib" -name '*.so*' | wc -l)
     echo "  Total .so entries: $SO_COUNT"
+
+    if [ "$PLATFORM_TYPE" = "android" ]; then
+      if [ -f "$TMPDIR/lib/libc++_shared.so" ]; then
+        echo "  ✓ lib/libc++_shared.so present"
+      else
+        echo "  ✗ MISSING: lib/libc++_shared.so"
+        ERRORS=$((ERRORS + 1))
+      fi
+
+      ANDROID_ARCH="${PLATFORM_ARCH#android-}"
+      if { [ "$ANDROID_ARCH" = "arm64-v8a" ] || [ "$ANDROID_ARCH" = "x86_64" ]; } && command -v readelf >/dev/null 2>&1; then
+        LOAD_ALIGNS=$(readelf -lW "$TMPDIR/lib/libmpv.so" 2>/dev/null | awk '$1 == "LOAD" {print $NF}' || true)
+        BAD_ALIGN=0
+        for align in $LOAD_ALIGNS; do
+          align_dec=$((align))
+          if [ "$align_dec" -lt 16384 ]; then
+            BAD_ALIGN=1
+          fi
+        done
+        if [ -z "$LOAD_ALIGNS" ]; then
+          echo "  ⚠ Could not read ELF LOAD alignments for lib/libmpv.so"
+          WARNINGS=$((WARNINGS + 1))
+        elif [ "$BAD_ALIGN" -eq 0 ]; then
+          echo "  ✓ 16 KB ELF LOAD alignment verified ($ANDROID_ARCH)"
+        else
+          echo "  ✗ ELF LOAD alignment < 16 KB (0x4000) in $ANDROID_ARCH: $LOAD_ALIGNS"
+          ERRORS=$((ERRORS + 1))
+        fi
+      fi
+    fi
     ;;
 
   windows)
@@ -104,13 +134,76 @@ case "$PLATFORM_TYPE" in
     fi
 
     HAS_IMPLIB=false
-    if [ -f "$TMPDIR/lib/libmpv.dll.a" ] || [ -f "$TMPDIR/lib/mpv.lib" ] || [ -f "$TMPDIR/lib/libmpv.lib" ]; then
+    if [ -f "$TMPDIR/lib/libmpv.dll.a" ] || [ -f "$TMPDIR/lib/mpv.lib" ] || [ -f "$TMPDIR/lib/libmpv.lib" ] || [ -f "$TMPDIR/lib/libmpv-2.lib" ]; then
       echo "  ✓ Import library present in lib/"
       HAS_IMPLIB=true
     fi
     if [ "$HAS_IMPLIB" = false ]; then
       echo "  ⚠ No import library found (libmpv.dll.a or mpv.lib)"
       WARNINGS=$((WARNINGS + 1))
+    fi
+
+    if [ -f "$TMPDIR/lib/mpv.def" ]; then
+      if grep -qiE '^[[:space:]]*LIBRARY[[:space:]]+"?libmpv-2\.dll"?' "$TMPDIR/lib/mpv.def"; then
+        echo "  ✓ lib/mpv.def declares LIBRARY libmpv-2.dll"
+      else
+        echo "  ✗ lib/mpv.def missing LIBRARY \"libmpv-2.dll\" directive (MSVC lib.exe would link mpv.dll)"
+        ERRORS=$((ERRORS + 1))
+      fi
+    fi
+
+    PE_OBJDUMP=""
+    if command -v llvm-objdump >/dev/null 2>&1; then
+      PE_OBJDUMP="llvm-objdump"
+    elif command -v objdump >/dev/null 2>&1; then
+      PE_OBJDUMP="objdump"
+    fi
+
+    if [ -n "$PE_OBJDUMP" ] && command -v python3 >/dev/null 2>&1 && [ "$HAS_DLL" = true ]; then
+      if python3 - "$TMPDIR/bin" "$PE_OBJDUMP" <<'PY'
+import glob, os, re, subprocess, sys
+
+bin_dir, tool = sys.argv[1], sys.argv[2]
+sys_dlls = {
+    "advapi32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
+    "combase.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "cryptbase.dll",
+    "d2d1.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3dcompiler_47.dll",
+    "dbghelp.dll", "dnsapi.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "dxva2.dll",
+    "evr.dll", "gdi32.dll", "imagehlp.dll", "imm32.dll", "iphlpapi.dll",
+    "kernel32.dll", "ksuser.dll", "mf.dll", "mfplat.dll", "mfuuid.dll",
+    "msacm32.dll", "msvcrt.dll", "mswsock.dll", "ncrypt.dll", "netapi32.dll",
+    "normaliz.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll",
+    "opengl32.dll", "powrprof.dll", "propsys.dll", "psapi.dll", "quartz.dll",
+    "rpcrt4.dll", "sechost.dll", "secur32.dll", "setupapi.dll", "shcore.dll",
+    "shell32.dll", "shfolder.dll", "shlwapi.dll", "strmiids.dll",
+    "synchronization.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "usp10.dll",
+    "uxtheme.dll", "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll",
+    "winspool.drv", "wldap32.dll", "ws2_32.dll", "wtsapi32.dll",
+}
+sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+present = {os.path.basename(p).lower() for p in glob.glob(os.path.join(bin_dir, "*.dll"))}
+missing = {}
+for dll_path in sorted(glob.glob(os.path.join(bin_dir, "*.dll"))):
+    out = subprocess.check_output([tool, "-p", dll_path], text=True, errors="replace")
+    for dep in re.findall(r"DLL Name:\s*(\S+)", out, flags=re.IGNORECASE):
+        dl = dep.lower()
+        if dl in present or dl in sys_dlls or dl.startswith(("api-ms-win-", "ext-ms-win-")):
+            continue
+        if sys_root and os.path.isfile(os.path.join(sys_root, "System32", dl)):
+            continue
+        missing.setdefault(dep, set()).add(os.path.basename(dll_path))
+if missing:
+    print("  ✗ Missing runtime DLL dependency(ies) in bin/:")
+    for dep, parents in sorted(missing.items()):
+        print(f"      - {dep} (needed by: {', '.join(sorted(parents))})")
+    sys.exit(1)
+print(f"  ✓ All non-system PE imports resolved within bin/ ({len(present)} DLLs)")
+PY
+      then
+        :
+      else
+        ERRORS=$((ERRORS + 1))
+      fi
     fi
     ;;
 
@@ -124,6 +217,22 @@ case "$PLATFORM_TYPE" in
     if [ "$HAS_LIB" = false ]; then
       echo "  ✗ MISSING: no .dylib in lib/"
       ERRORS=$((ERRORS + 1))
+    elif command -v otool >/dev/null 2>&1; then
+      LEAKED_REFS=0
+      for dylib in "$TMPDIR"/lib/*.dylib; do
+        [ -f "$dylib" ] || continue
+        LEAK="$(otool -L "$dylib" 2>/dev/null | tail -n +2 | grep -E '/opt/homebrew/|/usr/local/(Cellar|opt)/' || true)"
+        if [ -n "$LEAK" ]; then
+          echo "  ✗ Non-relocatable Homebrew path in $(basename "$dylib"):"
+          printf '%s\n' "$LEAK" | sed 's/^/      /'
+          LEAKED_REFS=$((LEAKED_REFS + 1))
+        fi
+      done
+      if [ "$LEAKED_REFS" -eq 0 ]; then
+        echo "  ✓ Zero Homebrew/Cellar load paths in lib/*.dylib"
+      else
+        ERRORS=$((ERRORS + LEAKED_REFS))
+      fi
     fi
     ;;
 
@@ -184,6 +293,61 @@ if [ "$PLATFORM_TYPE" = "linux" ] || [ "$PLATFORM_TYPE" = "android" ]; then
           ERRORS=$((ERRORS + 1))
         fi
       fi
+    fi
+  fi
+elif [ "$PLATFORM_TYPE" = "windows" ]; then
+  TARGET_DLL=$(find "$TMPDIR/bin" -maxdepth 1 -name 'libmpv-*.dll' -o -name 'mpv-*.dll' | head -n 1 || true)
+  if [ -n "$TARGET_DLL" ]; then
+    WIN_EXPORTED=""
+    if command -v llvm-readobj >/dev/null 2>&1; then
+      WIN_EXPORTED=$(llvm-readobj --coff-exports "$TARGET_DLL" 2>/dev/null | sed -n 's/^[[:space:]]*Name:[[:space:]]*\(mpv_[^[:space:]]*\)/\1/p' | sort -u || true)
+    elif command -v objdump >/dev/null 2>&1; then
+      WIN_EXPORTED=$(objdump -p "$TARGET_DLL" 2>/dev/null | awk '/^\s*\[[[:space:]]*[0-9]+\]/{print $NF}' | grep '^mpv_' | sort -u || true)
+    fi
+    if [ -n "$WIN_EXPORTED" ] && [ -f "$SYMBOLS_FILE" ]; then
+      echo ""
+      echo "── Exported Symbols (Windows PE) ──"
+      echo "  Total mpv_* symbols: $(echo "$WIN_EXPORTED" | grep -c '^mpv_' || true)"
+      MISSING_SYMBOLS=0
+      while IFS= read -r symbol; do
+        [[ "$symbol" =~ ^#.*$ ]] && continue
+        [[ -z "$symbol" ]] && continue
+        symbol=$(echo "$symbol" | tr -d '[:space:]')
+        if ! echo "$WIN_EXPORTED" | grep -qx "$symbol"; then
+          echo "  ✗ Missing symbol: $symbol"
+          MISSING_SYMBOLS=$((MISSING_SYMBOLS + 1))
+        fi
+      done < "$SYMBOLS_FILE"
+      if [ "$MISSING_SYMBOLS" -eq 0 ]; then
+        echo "  ✓ All expected symbols present"
+      else
+        echo "  ✗ $MISSING_SYMBOLS expected symbol(s) missing"
+        ERRORS=$((ERRORS + MISSING_SYMBOLS))
+      fi
+    fi
+  fi
+elif [ "$PLATFORM_TYPE" = "macos" ] && [ "$(uname -s)" = "Darwin" ]; then
+  TARGET_DYLIB=$(find "$TMPDIR/lib" -maxdepth 1 -name 'libmpv*.dylib' -type f | head -n 1 || true)
+  if [ -n "$TARGET_DYLIB" ] && command -v nm >/dev/null 2>&1 && [ -f "$SYMBOLS_FILE" ]; then
+    echo ""
+    echo "── Exported Symbols (macOS Mach-O) ──"
+    MAC_EXPORTED=$(nm -gU "$TARGET_DYLIB" 2>/dev/null | awk '$2 == "T" {sub(/^_/, "", $3); print $3}' | grep '^mpv_' | sort -u || true)
+    echo "  Total mpv_* symbols: $(echo "$MAC_EXPORTED" | grep -c '^mpv_' || true)"
+    MISSING_SYMBOLS=0
+    while IFS= read -r symbol; do
+      [[ "$symbol" =~ ^#.*$ ]] && continue
+      [[ -z "$symbol" ]] && continue
+      symbol=$(echo "$symbol" | tr -d '[:space:]')
+      if ! echo "$MAC_EXPORTED" | grep -qx "$symbol"; then
+        echo "  ✗ Missing symbol: $symbol"
+        MISSING_SYMBOLS=$((MISSING_SYMBOLS + 1))
+      fi
+    done < "$SYMBOLS_FILE"
+    if [ "$MISSING_SYMBOLS" -eq 0 ]; then
+      echo "  ✓ All expected symbols present"
+    else
+      echo "  ✗ $MISSING_SYMBOLS expected symbol(s) missing"
+      ERRORS=$((ERRORS + MISSING_SYMBOLS))
     fi
   fi
 fi

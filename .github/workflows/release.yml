@@ -130,10 +130,11 @@ jobs:
             bash scripts/verify-archive.sh "$archive" config/expected-symbols.txt
           done
 
-          cd release-files
-          sha256sum *.tar.gz *.zip 2>/dev/null | sort -k2 > SHA256SUMS.txt || \
-            sha256sum * | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd release-files
+            find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
 
       - name: Generate Release Notes
         run: |
@@ -153,7 +154,7 @@ jobs:
             [ -f "$f" ] || continue
             name="$(basename "$f")"
             size="$(du -h "$f" | cut -f1)"
-            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16)..."
+            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16 || true)..."
             echo "| \`${name}\` | ${size} | \`${sha}\` |" >> release-notes.md
           done
 
@@ -168,7 +169,7 @@ jobs:
             [ -f "$f" ] || continue
             name="$(basename "$f")"
             size="$(du -h "$f" | cut -f1)"
-            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16)..."
+            sha="$(grep "  ${name}$" release-files/SHA256SUMS.txt | awk '{print $1}' | cut -c1-16 || true)..."
             echo "| \`${name}\` | ${size} | \`${sha}\` |" >> release-notes.md
           done
 
