@@ -768,3 +768,66 @@ fn test_temporal_interpolation_and_hdr_compute_peak_and_osd_dirty_rect() {
     let off = (8 * 64 + 8) * 4;
     assert_eq!(out_osd[off], 255);
 }
+
+#[test]
+fn test_persistent_readback_strided_and_resize() {
+    let mut r = make_headless_renderer();
+    let w = 37u32;
+    let h = 21u32;
+    let mut src_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            src_rgba[off] = ((x * 7) % 255) as u8;
+            src_rgba[off + 1] = ((y * 11) % 255) as u8;
+            src_rgba[off + 2] = 180;
+            src_rgba[off + 3] = 255;
+        }
+    }
+    let cs_srgb = MpvWgpuColorSpace {
+        matrix: MpvWgpuColorMatrix::Rgb,
+        levels: MpvWgpuColorLevels::Full,
+        transfer: MpvWgpuTransfer::Srgb,
+        ..Default::default()
+    };
+    r.upload_frame(&MpvWgpuFrameDesc {
+        format: MpvWgpuPixelFormat::Rgba8,
+        width: w,
+        height: h,
+        num_planes: 1,
+        planes: [src_rgba.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()],
+        strides: [w * 4, 0, 0, 0],
+        color: cs_srgb,
+        zero_copy: MpvWgpuZeroCopyDesc::default(),
+    })
+    .unwrap();
+
+    let params = MpvWgpuRenderParams {
+        target_w: w,
+        target_h: h,
+        has_frame: true,
+        ..Default::default()
+    };
+    let tight = r.screenshot_rgba(&params, w, h).unwrap();
+
+    // Custom stride with sentinel bytes in padding must match pixel data & preserve sentinels
+    let row_bytes = (w as usize) * 4;
+    let custom_stride = row_bytes + 24;
+    let mut strided = vec![0x5Au8; custom_stride * (h as usize)];
+    r.screenshot_rgba_into(&params, w, h, &mut strided, custom_stride)
+        .unwrap();
+    for row in 0..(h as usize) {
+        let src_row = &tight[row * row_bytes..(row + 1) * row_bytes];
+        let dst_row = &strided[row * custom_stride..row * custom_stride + row_bytes];
+        assert_eq!(dst_row, src_row);
+        assert!(strided[row * custom_stride + row_bytes..(row + 1) * custom_stride]
+            .iter()
+            .all(|&b| b == 0x5A));
+    }
+
+    // Repeated call at same dimensions + subsequent resize
+    r.screenshot_rgba_into(&params, w, h, &mut strided, custom_stride)
+        .unwrap();
+    let resized = r.screenshot_rgba(&params, 64, 48).unwrap();
+    assert_eq!(resized.len(), 64 * 48 * 4);
+}

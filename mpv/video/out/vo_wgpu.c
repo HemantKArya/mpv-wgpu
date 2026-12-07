@@ -29,27 +29,7 @@
 
 #include "mpv_wgpu.h"
 #include "wgpu/context_platform.h"
-
-struct wgpu_opts {
-    int backend;
-    int power_pref;
-    int scale_algo;
-    int tone_map;
-    int hdr_mode;
-    bool deband;
-    float deband_threshold;
-    float deband_range;
-    int deband_iterations;
-    bool allow_sw;
-    bool vsync;
-    bool zero_copy;
-    bool debug;
-    bool headless;
-    bool interpolation;
-    bool hdr_compute_peak;
-    char *shader_path;
-    struct m_color background_color;
-};
+#include "wgpu/wgpu_opts.h"
 
 #define OPT_BASE_STRUCT struct wgpu_opts
 const struct m_sub_options wgpu_conf = {
@@ -65,18 +45,26 @@ const struct m_sub_options wgpu_conf = {
             {"low-power",        MPV_WGPU_POWER_LOW},
             {"high-performance", MPV_WGPU_POWER_HIGH})},
         {"wgpu-scale", OPT_CHOICE(scale_algo,
-            {"bilinear", MPV_WGPU_SCALE_BILINEAR},
-            {"bicubic",  MPV_WGPU_SCALE_BICUBIC},
-            {"mitchell", MPV_WGPU_SCALE_MITCHELL},
-            {"lanczos",  MPV_WGPU_SCALE_LANCZOS3})},
+            {"bilinear",         MPV_WGPU_SCALE_BILINEAR},
+            {"bicubic",          MPV_WGPU_SCALE_BICUBIC},
+            {"mitchell",         MPV_WGPU_SCALE_MITCHELL},
+            {"lanczos",          MPV_WGPU_SCALE_LANCZOS3},
+            {"spline36",         MPV_WGPU_SCALE_LANCZOS3},
+            {"ewa_lanczos",      MPV_WGPU_SCALE_LANCZOS3},
+            {"ewa_lanczossharp", MPV_WGPU_SCALE_LANCZOS3},
+            {"catmull_rom",      MPV_WGPU_SCALE_BICUBIC},
+            {"robidoux",         MPV_WGPU_SCALE_BICUBIC})},
         {"wgpu-tone-mapping", OPT_CHOICE(tone_map,
-            {"auto",     MPV_WGPU_TONEMAP_AUTO},
-            {"bt.2390",  MPV_WGPU_TONEMAP_BT2390},
-            {"spline",   MPV_WGPU_TONEMAP_SPLINE},
-            {"reinhard", MPV_WGPU_TONEMAP_REINHARD},
-            {"mobius",   MPV_WGPU_TONEMAP_MOBIUS},
-            {"hable",    MPV_WGPU_TONEMAP_HABLE},
-            {"clip",     MPV_WGPU_TONEMAP_CLIP})},
+            {"auto",      MPV_WGPU_TONEMAP_AUTO},
+            {"bt.2390",   MPV_WGPU_TONEMAP_BT2390},
+            {"bt.2446a",  MPV_WGPU_TONEMAP_BT2390},
+            {"st2094-40", MPV_WGPU_TONEMAP_BT2390},
+            {"spline",    MPV_WGPU_TONEMAP_SPLINE},
+            {"reinhard",  MPV_WGPU_TONEMAP_REINHARD},
+            {"mobius",    MPV_WGPU_TONEMAP_MOBIUS},
+            {"hable",     MPV_WGPU_TONEMAP_HABLE},
+            {"clip",      MPV_WGPU_TONEMAP_CLIP},
+            {"linear",    MPV_WGPU_TONEMAP_CLIP})},
         {"wgpu-hdr", OPT_CHOICE(hdr_mode,
             {"auto", MPV_WGPU_HDR_AUTO},
             {"no",   MPV_WGPU_HDR_DISABLE},
@@ -94,6 +82,15 @@ const struct m_sub_options wgpu_conf = {
         {"wgpu-hdr-compute-peak", OPT_BOOL(hdr_compute_peak)},
         {"wgpu-shader", OPT_STRING(shader_path)},
         {"background-color", OPT_COLOR(background_color)},
+        /* Legacy vo_gpu/vo_gpu_next option aliases for drop-in mpv compatibility */
+        {"scale", OPT_ALIAS("wgpu-scale")},
+        {"tone-mapping", OPT_ALIAS("wgpu-tone-mapping")},
+        {"deband", OPT_ALIAS("wgpu-deband")},
+        {"deband-threshold", OPT_ALIAS("wgpu-deband-threshold")},
+        {"deband-range", OPT_ALIAS("wgpu-deband-range")},
+        {"deband-iterations", OPT_ALIAS("wgpu-deband-iterations")},
+        {"interpolation", OPT_ALIAS("wgpu-interpolation")},
+        {"hdr-compute-peak", OPT_ALIAS("wgpu-hdr-compute-peak")},
         {0}
     },
     .size = sizeof(struct wgpu_opts),
@@ -115,6 +112,7 @@ const struct m_sub_options wgpu_conf = {
         .hdr_compute_peak = true,
         .background_color = {0, 0, 0, 255},
     },
+    .change_flags = UPDATE_VIDEO,
 };
 
 struct priv {
@@ -132,6 +130,7 @@ struct priv {
     struct mp_osd_res osd_res;
     struct mp_image_params cur_params;
     struct mp_image *tmp_sw_frame;
+    char *loaded_shader_path;
     MpvWgpuOsdQuad *osd_quads;
     size_t osd_quads_cap;
 };
@@ -489,13 +488,23 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
 
 static void reload_user_shader(struct priv *p)
 {
-    if (!p->opts->shader_path || !p->opts->shader_path[0]) {
+    const char *req = (p->opts->shader_path && p->opts->shader_path[0])
+                          ? p->opts->shader_path
+                          : "";
+    const char *cur = p->loaded_shader_path ? p->loaded_shader_path : "";
+    if (strcmp(req, cur) == 0)
+        return;
+
+    talloc_free(p->loaded_shader_path);
+    p->loaded_shader_path = talloc_strdup(p, req);
+
+    if (!req[0]) {
         mpv_wgpu_set_user_shader(p->wgpu, NULL);
         return;
     }
-    char *path = mp_get_user_path(NULL, p->global, p->opts->shader_path);
+    char *path = mp_get_user_path(NULL, p->global, req);
     if (!path)
-        path = talloc_strdup(NULL, p->opts->shader_path);
+        path = talloc_strdup(NULL, req);
     bstr data = stream_read_file(path, NULL, p->global, 1024 * 1024);
     talloc_free(path);
     if (data.len) {

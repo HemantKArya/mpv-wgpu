@@ -264,24 +264,38 @@ pub unsafe extern "C" fn mpv_wgpu_screenshot(
     out_rgba: *mut u8,
     out_size: usize,
 ) -> bool {
-    if ctx.is_null() || params.is_null() || out_rgba.is_null() {
+    let stride = (width as usize).saturating_mul(4);
+    unsafe { mpv_wgpu_screenshot_strided(ctx, params, width, height, out_rgba, stride, out_size) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_wgpu_screenshot_strided(
+    ctx: *mut MpvWgpuContext,
+    params: *const MpvWgpuRenderParams,
+    width: u32,
+    height: u32,
+    out_rgba: *mut u8,
+    out_stride: usize,
+    out_size: usize,
+) -> bool {
+    if ctx.is_null() || params.is_null() || out_rgba.is_null() || width == 0 || height == 0 {
         return false;
     }
-    let needed = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    if out_size < needed || needed == 0 {
-        set_last_error("Output buffer too small for screenshot");
+    let min_row = (width as usize).saturating_mul(4);
+    let stride = if out_stride == 0 { min_row } else { out_stride };
+    let needed = stride.saturating_mul(height as usize);
+    if stride < min_row || out_size < needed || needed == 0 {
+        set_last_error("Output buffer too small or invalid stride for screenshot");
         return false;
     }
     let ctx = unsafe { &mut *ctx };
     let p = unsafe { &*params };
-    match catch_unwind(AssertUnwindSafe(|| ctx.renderer.screenshot_rgba(p, width, height))) {
-        Ok(Ok(bytes)) => {
-            let dst = unsafe { std::slice::from_raw_parts_mut(out_rgba, needed) };
-            dst.copy_from_slice(&bytes[..needed]);
-            true
-        }
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_rgba, needed) };
+    match catch_unwind(AssertUnwindSafe(|| {
+        ctx.renderer
+            .screenshot_rgba_into(p, width, height, dst, stride)
+    })) {
+        Ok(Ok(())) => true,
         Ok(Err(e)) => {
             set_last_error(e);
             false

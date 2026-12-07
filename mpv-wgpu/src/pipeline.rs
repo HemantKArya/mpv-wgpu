@@ -163,6 +163,15 @@ struct IntermediateTex {
     view: TextureView,
 }
 
+struct ReadbackTarget {
+    w: u32,
+    h: u32,
+    padded_bpr: u32,
+    tex: Texture,
+    view: TextureView,
+    buf: Buffer,
+}
+
 struct TargetPipes {
     tonemap_pipe: RenderPipeline,
     direct_pipe: RenderPipeline,
@@ -252,6 +261,9 @@ pub struct MpvWgpuRenderer {
 
     // Pending surface frame for render -> present split
     pending_frame: Option<SurfaceTexture>,
+
+    // Persistent headless readback target (avoids per-frame GPU texture & staging buffer alloc)
+    readback: Option<ReadbackTarget>,
 }
 
 impl MpvWgpuRenderer {
@@ -648,6 +660,7 @@ impl MpvWgpuRenderer {
             has_prev_lin: false,
             frame_uploaded: false,
             pending_frame: None,
+            readback: None,
         };
 
         let fmt = renderer.dev.target_format;
@@ -1872,47 +1885,80 @@ impl MpvWgpuRenderer {
         Ok(())
     }
 
-    pub fn screenshot_rgba(
+    pub fn screenshot_rgba_into(
         &mut self,
         params: &MpvWgpuRenderParams,
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>, String> {
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let tex = self.dev.device.create_texture(&TextureDescriptor {
-            label: Some("mpv-wgpu-screenshot"),
-            size: Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = tex.create_view(&TextureViewDescriptor::default());
+        let unpadded_bpr = (w as usize) * 4;
+        if dst_stride < unpadded_bpr {
+            return Err(format!(
+                "Destination stride ({dst_stride}) smaller than row width ({unpadded_bpr})"
+            ));
+        }
+        let needed = dst_stride
+            .checked_mul(h as usize)
+            .ok_or_else(|| "Readback buffer size overflow".to_string())?;
+        if dst.len() < needed {
+            return Err(format!(
+                "Destination buffer too small ({} < {needed})",
+                dst.len()
+            ));
+        }
+
+        let reuse = matches!(self.readback.as_ref(), Some(rb) if rb.w == w && rb.h == h);
+        if !reuse {
+            let tex = self.dev.device.create_texture(&TextureDescriptor {
+                label: Some("mpv-wgpu-screenshot"),
+                size: Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            let align = COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = (w * 4).div_ceil(align) * align;
+            let buf_size = (padded_bpr as u64) * (h as u64);
+            let buf = self.dev.device.create_buffer(&BufferDescriptor {
+                label: Some("mpv-wgpu-readback"),
+                size: buf_size,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback = Some(ReadbackTarget {
+                w,
+                h,
+                padded_bpr,
+                tex,
+                view,
+                buf,
+            });
+        }
+
+        let (view, padded_bpr) = {
+            let rb = self.readback.as_ref().unwrap();
+            (rb.view.clone(), rb.padded_bpr)
+        };
+
         let mut p = *params;
         p.target_w = w;
         p.target_h = h;
         self.render_to_view(&view, TextureFormat::Rgba8Unorm, &p)?;
 
-        let unpadded_bpr = w * 4;
-        let align = COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let buf_size = (padded_bpr as u64) * (h as u64);
-
-        let readback = self.dev.device.create_buffer(&BufferDescriptor {
-            label: Some("mpv-wgpu-readback"),
-            size: buf_size,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
+        let rb = self.readback.as_ref().unwrap();
         let mut encoder = self
             .dev
             .device
@@ -1921,13 +1967,13 @@ impl MpvWgpuRenderer {
             });
         encoder.copy_texture_to_buffer(
             TexelCopyTextureInfo {
-                texture: &tex,
+                texture: &rb.tex,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
             TexelCopyBufferInfo {
-                buffer: &readback,
+                buffer: &rb.buf,
                 layout: TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bpr),
@@ -1942,7 +1988,7 @@ impl MpvWgpuRenderer {
         );
         self.dev.queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
+        let slice = rb.buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -1952,18 +1998,36 @@ impl MpvWgpuRenderer {
             .map_err(|_| "Readback channel closed".to_string())?
             .map_err(|e| format!("Map failed: {e:?}"))?;
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
-        let mut out = vec![0u8; (unpadded_bpr as usize) * (h as usize)];
-        for row in 0..(h as usize) {
-            let src_off = row * (padded_bpr as usize);
-            let dst_off = row * (unpadded_bpr as usize);
-            out[dst_off..dst_off + (unpadded_bpr as usize)]
-                .copy_from_slice(&mapped[src_off..src_off + (unpadded_bpr as usize)]);
+        {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
+            if dst_stride == unpadded_bpr && padded_bpr as usize == unpadded_bpr {
+                dst[..needed].copy_from_slice(&mapped[..needed]);
+            } else {
+                for row in 0..(h as usize) {
+                    let src_off = row * (padded_bpr as usize);
+                    let dst_off = row * dst_stride;
+                    dst[dst_off..dst_off + unpadded_bpr]
+                        .copy_from_slice(&mapped[src_off..src_off + unpadded_bpr]);
+                }
+            }
         }
-        drop(mapped);
-        readback.unmap();
+        rb.buf.unmap();
+        Ok(())
+    }
+
+    pub fn screenshot_rgba(
+        &mut self,
+        params: &MpvWgpuRenderParams,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let stride = (w as usize) * 4;
+        let mut out = vec![0u8; stride * (h as usize)];
+        self.screenshot_rgba_into(params, w, h, &mut out, stride)?;
         Ok(out)
     }
 

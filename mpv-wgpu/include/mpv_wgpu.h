@@ -284,6 +284,9 @@ bool mpv_wgpu_present(MpvWgpuContext *ctx);
 
 bool mpv_wgpu_screenshot(MpvWgpuContext *ctx, const MpvWgpuRenderParams *params,
                          uint32_t width, uint32_t height, uint8_t *out_rgba, size_t out_size);
+bool mpv_wgpu_screenshot_strided(MpvWgpuContext *ctx, const MpvWgpuRenderParams *params,
+                                 uint32_t width, uint32_t height, uint8_t *out_rgba,
+                                 size_t out_stride, size_t out_size);
 
 void mpv_wgpu_get_perf(const MpvWgpuContext *ctx, MpvWgpuPerfData *out_perf);
 bool mpv_wgpu_is_hdr_active(const MpvWgpuContext *ctx);
