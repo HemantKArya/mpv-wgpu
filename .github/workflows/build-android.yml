@@ -21,6 +21,10 @@ env:
   FRIBIDI_VERSION: 1.0.16
   HARFBUZZ_VERSION: 10.4.0
   LIBASS_VERSION: 0.17.3
+  LIBUNIBREAK_VERSION: 6.1
+  DAV1D_VERSION: 1.5.1
+  MBEDTLS_VERSION: 3.6.2
+  LUA_VERSION: 5.2.4
 
 jobs:
   build:
@@ -69,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            autoconf automake cmake libtool make meson ninja-build \
+            autoconf automake bzip2 cmake libtool make meson ninja-build \
             nasm pkg-config python3 wget xz-utils unzip
 
       - name: Setup Android NDK
@@ -139,15 +143,77 @@ jobs:
             -Dtests=disabled -Ddocs=disabled -Dutilities=disabled
           ninja -C "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" install
 
+          # libunibreak
+          wget -q "https://github.com/adah1972/libunibreak/releases/download/libunibreak_6_1/libunibreak-${{ env.LIBUNIBREAK_VERSION }}.tar.gz"
+          tar -xf "libunibreak-${{ env.LIBUNIBREAK_VERSION }}.tar.gz"
+          (
+            cd "libunibreak-${{ env.LIBUNIBREAK_VERSION }}"
+            ./configure --host="${{ matrix.clang_triple }}" --prefix="$PREFIX" --enable-static --disable-shared
+            make -j"$(nproc)"
+            make install
+          )
+
           # libass
           wget -q "https://github.com/libass/libass/releases/download/${{ env.LIBASS_VERSION }}/libass-${{ env.LIBASS_VERSION }}.tar.xz"
           tar -xf "libass-${{ env.LIBASS_VERSION }}.tar.xz"
           meson setup "libass-${{ env.LIBASS_VERSION }}/build" "libass-${{ env.LIBASS_VERSION }}" \
             --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
-            -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled -Drequire-system-font-provider=false
+            -Dasm=disabled -Dlibunibreak=enabled -Dfontconfig=disabled -Drequire-system-font-provider=false
           ninja -C "libass-${{ env.LIBASS_VERSION }}/build" install
 
-          # ffmpeg (static, mediacodec + jni enabled)
+          # dav1d
+          wget -q "https://code.videolan.org/videolan/dav1d/-/archive/${{ env.DAV1D_VERSION }}/dav1d-${{ env.DAV1D_VERSION }}.tar.gz"
+          tar -xf "dav1d-${{ env.DAV1D_VERSION }}.tar.gz"
+          DAV1D_ASM=true
+          [ "${{ matrix.abi }}" = "x86" ] && DAV1D_ASM=false
+          meson setup "dav1d-${{ env.DAV1D_VERSION }}/build" "dav1d-${{ env.DAV1D_VERSION }}" \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false \
+            -Denable_asm="$DAV1D_ASM"
+          ninja -C "dav1d-${{ env.DAV1D_VERSION }}/build" install
+
+          # mbedtls
+          wget -q "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${{ env.MBEDTLS_VERSION }}/mbedtls-${{ env.MBEDTLS_VERSION }}.tar.bz2"
+          tar -xf "mbedtls-${{ env.MBEDTLS_VERSION }}.tar.bz2"
+          cmake -S "mbedtls-${{ env.MBEDTLS_VERSION }}" -B "mbedtls-${{ env.MBEDTLS_VERSION }}/build" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM="android-${{ env.API_LEVEL }}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+            -DENABLE_PROGRAMS=OFF \
+            -DENABLE_TESTING=OFF
+          cmake --build "mbedtls-${{ env.MBEDTLS_VERSION }}/build" -j"$(nproc)"
+          cmake --install "mbedtls-${{ env.MBEDTLS_VERSION }}/build"
+
+          # lua 5.2
+          wget -q "https://www.lua.org/ftp/lua-${{ env.LUA_VERSION }}.tar.gz"
+          tar -xf "lua-${{ env.LUA_VERSION }}.tar.gz"
+          (
+            cd "lua-${{ env.LUA_VERSION }}/src"
+            make -j"$(nproc)" CC="$CC" AR="$AR rcu" RANLIB="$RANLIB" MYCFLAGS="-O2 -fPIC -DLUA_USE_POSIX" liblua.a
+            mkdir -p "$PREFIX/include/lua5.2" "$PREFIX/lib/pkgconfig"
+            cp -p lua.h luaconf.h lualib.h lauxlib.h "$PREFIX/include/lua5.2/"
+            cp -p liblua.a "$PREFIX/lib/"
+          )
+          cat > "$PREFIX/lib/pkgconfig/lua52.pc" <<EOF
+          prefix=$PREFIX
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include/lua5.2
+
+          Name: Lua
+          Description: Lua 5.2
+          Version: ${{ env.LUA_VERSION }}
+          Libs: -L\${libdir} -llua -lm
+          Cflags: -I\${includedir}
+          EOF
+
+          # ffmpeg (static, mediacodec + jni + dav1d + mbedtls + gpl)
           wget -q "https://ffmpeg.org/releases/ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
           tar -xf "ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
           mkdir -p ffmpeg-build && cd ffmpeg-build
@@ -164,15 +230,22 @@ jobs:
             --ranlib="$RANLIB" \
             --nm="$NM" \
             --strip="$STRIP" \
+            --pkg-config=pkg-config \
+            --pkg-config-flags="--static" \
             --enable-static \
             --disable-shared \
             --disable-doc \
             --disable-programs \
             --enable-pic \
+            --enable-gpl \
+            --enable-version3 \
             --enable-jni \
             --enable-mediacodec \
+            --enable-libdav1d \
+            --enable-mbedtls \
             $EXTRA_FF_FLAGS \
-            --extra-cflags="-O2 -fPIC"
+            --extra-cflags="-I$PREFIX/include -O2 -fPIC" \
+            --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384"
           make -j"$(nproc)"
           make install
 
@@ -210,13 +283,14 @@ jobs:
             -Daudiotrack=enabled \
             -Dopensles=enabled \
             -Diconv=disabled \
-            -Dlua=disabled \
+            -Dlua=lua52 \
             -Djavascript=disabled \
             -Dmanpage-build=disabled \
             -Dc_args="-I$PREFIX/include" \
-            -Dc_link_args="-L$PREFIX/lib -Wl,-z,max-page-size=16384"
+            -Dc_link_args="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,-u,av_jni_set_java_vm"
           meson compile -C mpv/build
           "$TC/llvm-strip" --strip-unneeded mpv/build/libmpv.so* || true
+          "$TC/llvm-nm" -D --defined-only mpv/build/libmpv.so | grep -q ' T av_jni_set_java_vm$'
 
       - name: Package & verify Android SDK archive
         run: |

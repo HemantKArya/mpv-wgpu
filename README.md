@@ -107,7 +107,7 @@ meson test -C mpv/build --print-errorlogs
 
 ### 4. Android SDK Integration (`libmpv-android-*.tar.gz`)
 
-Prebuilt Android shared libraries (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` with 16 KB page alignment, MediaCodec, AAudio/AudioTrack/OpenSLES, `vo_wgpu`, `mpv-net`, and `--seek-preview`) are published automatically on `main` nightly builds and tagged releases:
+Prebuilt Android shared libraries (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` with 16 KB page alignment, MediaCodec, `libdav1d` AV1, `lua 5.2`, `libass` + `libunibreak`, `mbedtls`, AAudio/AudioTrack/OpenSLES, exported `av_jni_set_java_vm`, `vo_wgpu`, `mpv-net`, and `--seek-preview`) are published automatically on `main` nightly builds and tagged releases:
 
 - Extract `lib/libmpv.so` and `lib/libc++_shared.so` into your Android module's `src/main/jniLibs/<abi>/`.
 - Include C headers from `include/mpv/` (`client.h`, `render.h`, `render_wgpu.h`, `stream_cb.h`, `mpv_wgpu.h`, `mpv_net.h`).

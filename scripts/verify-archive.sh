@@ -174,6 +174,15 @@ if [ "$PLATFORM_TYPE" = "linux" ] || [ "$PLATFORM_TYPE" = "android" ]; then
         echo "  ✗ $MISSING_SYMBOLS expected symbol(s) missing"
         ERRORS=$((ERRORS + MISSING_SYMBOLS))
       fi
+
+      if [ "$PLATFORM_TYPE" = "android" ]; then
+        if nm -D --defined-only "$TARGET_SO" 2>/dev/null | grep -q ' T av_jni_set_java_vm$'; then
+          echo "  ✓ av_jni_set_java_vm exported"
+        else
+          echo "  ✗ Missing Android JNI symbol: av_jni_set_java_vm"
+          ERRORS=$((ERRORS + 1))
+        fi
+      fi
     fi
   fi
 fi
