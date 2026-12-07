@@ -12,4 +12,4 @@ pub use cache::{DiskCacheMode, SparseSpoolCache};
 pub use client::{NetClientConfig, UrlRefresher};
 pub use http_stream::{FastHttpStream, StreamStats};
 pub use manifest::{parse_dash, parse_hls, MediaKind, MediaSegment, ParsedManifest, VariantStream};
-pub use resolver::{resolve_url, resolve_with_ytdl, ResolvedMedia};
+pub use resolver::{resolve_url, resolve_with_ytdl, resolve_with_ytdl_with_proxy, ResolvedMedia};

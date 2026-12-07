@@ -17,6 +17,8 @@ pub struct NetClientConfig {
     pub referer: Option<String>,
     pub custom_headers: Option<String>,
     pub http_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub proxy_http1_only: bool,
     pub timeout_secs: f64,
     pub stall_timeout_secs: f64,
     pub tls_verify: bool,
@@ -36,6 +38,9 @@ impl fmt::Debug for NetClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NetClientConfig")
             .field("user_agent", &self.user_agent)
+            .field("http_proxy", &self.http_proxy)
+            .field("no_proxy", &self.no_proxy)
+            .field("proxy_http1_only", &self.proxy_http1_only)
             .field("timeout_secs", &self.timeout_secs)
             .field("stall_timeout_secs", &self.stall_timeout_secs)
             .field("tls_verify", &self.tls_verify)
@@ -57,6 +62,8 @@ impl Default for NetClientConfig {
             referer: None,
             custom_headers: None,
             http_proxy: None,
+            no_proxy: None,
+            proxy_http1_only: false,
             timeout_secs: 15.0,
             stall_timeout_secs: 8.0,
             tls_verify: true,
@@ -97,6 +104,8 @@ struct ClientKey {
     referer: Option<String>,
     custom_headers: Option<String>,
     http_proxy: Option<String>,
+    no_proxy: Option<String>,
+    proxy_http1_only: bool,
     connect_timeout_ms: u64,
     stall_timeout_ms: u64,
     tls_verify: bool,
@@ -138,14 +147,67 @@ pub fn global_estimated_bps() -> u64 {
     LAST_ESTIMATED_BPS.load(Ordering::Relaxed)
 }
 
+/// Returns true if `spec` explicitly disables proxying (`none` or `direct`).
+pub fn is_proxy_disabled(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("direct")
+}
+
+/// Returns true if `spec` configures a SOCKS4/SOCKS4a/SOCKS5/SOCKS5h proxy URL.
+pub fn is_socks_proxy(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower.starts_with("socks5h://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks4a://")
+        || lower.starts_with("socks4://")
+}
+
+fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn resolve_env_proxy() -> Option<String> {
+    for var in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !is_proxy_disabled(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when a proxy (explicit or environment) is active for this config.
+pub fn has_active_proxy(cfg: &NetClientConfig) -> bool {
+    match cfg.http_proxy.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => !is_proxy_disabled(s),
+        _ => resolve_env_proxy().is_some(),
+    }
+}
+
 static CLIENT_POOL: OnceLock<Mutex<Vec<(ClientKey, Client)>>> = OnceLock::new();
 const MAX_CACHED_CLIENTS: usize = 16;
 
 pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
+    let proxied = has_active_proxy(cfg);
+    let max_connect = if proxied { 20.0 } else { 10.0 };
     let connect_secs = if cfg.timeout_secs > 0.1 {
-        cfg.timeout_secs.min(10.0)
+        cfg.timeout_secs.min(max_connect)
     } else {
-        10.0
+        max_connect
     };
     let stall_secs = if cfg.stall_timeout_secs > 0.1 {
         cfg.stall_timeout_secs
@@ -158,6 +220,8 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         referer: cfg.referer.clone(),
         custom_headers: cfg.custom_headers.clone(),
         http_proxy: cfg.http_proxy.clone(),
+        no_proxy: cfg.no_proxy.clone(),
+        proxy_http1_only: cfg.proxy_http1_only,
         connect_timeout_ms: (connect_secs * 1000.0).round() as u64,
         stall_timeout_ms: (stall_secs * 1000.0).round() as u64,
         tls_verify: cfg.tls_verify,
@@ -218,8 +282,17 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(20))
         .pool_max_idle_per_host(16)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .http2_adaptive_window(true);
+        .pool_idle_timeout(Duration::from_secs(90));
+
+    if cfg.proxy_http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true);
+    }
 
     #[cfg(feature = "http3")]
     if cfg.enable_http3 {
@@ -229,11 +302,35 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
     if !cfg.tls_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    if let Some(ref proxy_url) = cfg.http_proxy {
-        if !proxy_url.is_empty() {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| format!("Invalid HTTP proxy '{proxy_url}': {e}"))?;
-            builder = builder.proxy(proxy);
+
+    let apply_no_proxy = |proxy: reqwest::Proxy| -> reqwest::Proxy {
+        match cfg.no_proxy.as_deref() {
+            Some(np) if np.trim().is_empty() => proxy.no_proxy(None),
+            Some(np) => proxy.no_proxy(reqwest::NoProxy::from_string(np)),
+            None => proxy.no_proxy(reqwest::NoProxy::from_env()),
+        }
+    };
+
+    match cfg.http_proxy.as_deref().map(str::trim) {
+        Some(proxy_url) if !proxy_url.is_empty() => {
+            if is_proxy_disabled(proxy_url) {
+                builder = builder.no_proxy();
+            } else {
+                let normalized = normalize_proxy_url(proxy_url);
+                let proxy = reqwest::Proxy::all(&normalized)
+                    .map_err(|e| format!("Invalid proxy '{proxy_url}': {e}"))?;
+                builder = builder.no_proxy().proxy(apply_no_proxy(proxy));
+            }
+        }
+        _ => {
+            if cfg.no_proxy.is_some() {
+                if let Some(env_proxy) = resolve_env_proxy() {
+                    let normalized = normalize_proxy_url(&env_proxy);
+                    let proxy = reqwest::Proxy::all(&normalized)
+                        .map_err(|e| format!("Invalid env proxy '{env_proxy}': {e}"))?;
+                    builder = builder.no_proxy().proxy(apply_no_proxy(proxy));
+                }
+            }
         }
     }
 

@@ -210,8 +210,16 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
             av_dict_set(dict, "rw_timeout", buf, 0);
         }
     }
-    if (opts->http_proxy && opts->http_proxy[0])
-        av_dict_set(dict, "http_proxy", opts->http_proxy, 0);
+    if (opts->http_proxy && opts->http_proxy[0]) {
+        bstr p = bstr_strip(bstr0(opts->http_proxy));
+        bool disabled = bstrcasecmp(p, bstr0("none")) == 0 || bstrcasecmp(p, bstr0("direct")) == 0;
+        bool is_socks = bstr_case_startswith(p, bstr0("socks5h://")) ||
+                        bstr_case_startswith(p, bstr0("socks5://")) ||
+                        bstr_case_startswith(p, bstr0("socks4a://")) ||
+                        bstr_case_startswith(p, bstr0("socks4://"));
+        if (!disabled && !is_socks)
+            av_dict_set(dict, "http_proxy", opts->http_proxy, 0);
+    }
 
     struct stream_lavf_opts *lavf_opts =
         mp_get_config_group(temp, global, &stream_lavf_conf);

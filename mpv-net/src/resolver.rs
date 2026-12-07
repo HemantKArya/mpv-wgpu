@@ -1,10 +1,12 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::client::{build_http_client, shared_runtime, NetClientConfig};
+use crate::client::{build_http_client, is_proxy_disabled, shared_runtime, NetClientConfig};
+use crate::http_stream::{is_response_compressed, parse_content_range, reconcile_content_length};
 use crate::manifest::{parse_dash, parse_hls, ParsedManifest};
 
 #[derive(Clone, Debug)]
@@ -33,12 +35,18 @@ pub fn resolve_url(url: &str, cfg: &NetClientConfig) -> Result<ResolvedMedia, St
     shared_runtime().block_on(async {
         let resp = client
             .get(url)
-            .header(reqwest::header::RANGE, "bytes=0-16383")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, "bytes=0-16383")
             .send()
             .await
             .map_err(|e| format!("Failed resolving {url}: {e}"))?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            return Err(format!(
+                "HTTP 407 Proxy Authentication Required resolving {url}"
+            ));
+        }
         if !status.is_success() {
             return Err(format!("HTTP {status} resolving {url}"));
         }
@@ -55,11 +63,23 @@ pub fn resolve_url(url: &str, cfg: &NetClientConfig) -> Result<ResolvedMedia, St
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.eq_ignore_ascii_case("bytes"))
                 .unwrap_or(false);
-        let content_length = resp
+        let parsed_cr = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let raw_cl = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let content_length = if is_response_compressed(resp.headers()) {
+            None
+        } else if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            parsed_cr.and_then(|c| c.total)
+        } else {
+            reconcile_content_length(raw_cl, parsed_cr.as_ref())
+        };
 
         let looks_hls = final_url.contains(".m3u8")
             || ctype
@@ -127,14 +147,31 @@ struct YtdlFormat {
 /// Optional fallback extractor wrapping `yt-dlp --dump-single-json` with strict
 /// timeout and `kill_on_drop(true)` process cleanup.
 pub fn resolve_with_ytdl(binary: &str, url: &str, timeout_secs: f64) -> Result<ResolvedMedia, String> {
+    resolve_with_ytdl_with_proxy(binary, url, timeout_secs, None)
+}
+
+/// Same as [`resolve_with_ytdl`], forwarding an explicit HTTP/SOCKS proxy to `yt-dlp`.
+pub fn resolve_with_ytdl_with_proxy(
+    binary: &str,
+    url: &str,
+    timeout_secs: f64,
+    proxy: Option<&str>,
+) -> Result<ResolvedMedia, String> {
     let bin = if binary.is_empty() { "yt-dlp" } else { binary };
     shared_runtime().block_on(async {
         let mut cmd = Command::new(bin);
         cmd.arg("--no-playlist")
             .arg("--dump-single-json")
             .arg("--no-warnings")
-            .arg("--skip-download")
-            .arg(url)
+            .arg("--skip-download");
+        if let Some(p) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
+            if is_proxy_disabled(p) {
+                cmd.arg("--proxy").arg("");
+            } else {
+                cmd.arg("--proxy").arg(p);
+            }
+        }
+        cmd.arg(url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);

@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use reqwest::header::{ETAG, IF_RANGE, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{DiskSpoolHandle, SparseSpoolCache};
-use crate::client::{build_http_client, record_global_bandwidth, shared_runtime, NetClientConfig};
+use crate::client::{
+    build_http_client, has_active_proxy, record_global_bandwidth, shared_runtime, NetClientConfig,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamStats {
@@ -55,7 +57,7 @@ impl ActiveChunk {
 struct StreamInner {
     url: RwLock<String>,
     etag: RwLock<Option<String>>,
-    client: Client,
+    client: RwLock<Client>,
     cfg: NetClientConfig,
     chunk_size: usize,
     total_size: Option<u64>,
@@ -96,6 +98,10 @@ impl StreamInner {
 
     fn current_etag(&self) -> Option<String> {
         self.etag.read().unwrap().clone()
+    }
+
+    fn current_client(&self) -> Client {
+        self.client.read().unwrap().clone()
     }
 
     fn stall_duration(&self) -> Duration {
@@ -250,12 +256,70 @@ pub struct FastHttpStream {
     inner: Arc<StreamInner>,
 }
 
-fn parse_content_range_total(header_val: &str) -> Option<u64> {
-    let (_, total_str) = header_val.trim().rsplit_once('/')?;
-    if total_str == "*" {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedContentRange {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub total: Option<u64>,
+}
+
+pub(crate) fn parse_content_range(header_val: &str) -> Option<ParsedContentRange> {
+    let trimmed = header_val.trim();
+    // Case-insensitive "bytes " prefix per RFC 9110
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
         return None;
     }
-    total_str.parse::<u64>().ok()
+    let rest = trimmed[5..].trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    let range_trimmed = range_part.trim();
+    if range_trimmed == "*" {
+        return Some(ParsedContentRange {
+            start: None,
+            end: None,
+            total,
+        });
+    }
+    let (start_s, end_s) = range_trimmed.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    Some(ParsedContentRange {
+        start: Some(start),
+        end: Some(end),
+        total,
+    })
+}
+
+/// Media3 `HttpUtil.getContentLength` reconciliation: falls back to `Content-Range`
+/// when proxies strip `Content-Length`, and resolves discrepancies via `max()`.
+pub(crate) fn reconcile_content_length(
+    content_length: Option<u64>,
+    cr: Option<&ParsedContentRange>,
+) -> Option<u64> {
+    let from_range = cr.and_then(|c| Some(c.end?.checked_sub(c.start?)?.checked_add(1)?));
+    match (content_length, from_range) {
+        (None, Some(rl)) => Some(rl),
+        (Some(cl), Some(rl)) if cl != rl => Some(cl.max(rl)),
+        (cl, _) => cl,
+    }
+}
+
+pub(crate) fn is_response_compressed(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("identity")
+        })
+        .unwrap_or(false)
 }
 
 /// RFC 9110 §13.1.5 forbids weak ETags (`W/"..."`) in `If-Range`; servers reject
@@ -487,8 +551,12 @@ async fn fetch_range_progressive_from(
         }
         let range_hdr = format!("bytes={req_start}-{end}");
         let req_url = inner.current_url();
+        let client = inner.current_client();
 
-        let mut req = inner.client.get(&req_url).header(RANGE, &range_hdr);
+        let mut req = client
+            .get(&req_url)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, &range_hdr);
         if let Some(etag) = inner.current_etag() {
             if let Ok(val) = reqwest::header::HeaderValue::from_str(&etag) {
                 req = req.header(IF_RANGE, val);
@@ -509,41 +577,70 @@ async fn fetch_range_progressive_from(
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
-                if status == StatusCode::PARTIAL_CONTENT {
-                    match stream_response_into_active(
-                        inner,
-                        resp,
-                        active,
-                        stall_dur,
-                        seek_tok,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            let got = active.current_len();
-                            if got < expected_len && attempt < max_attempts {
-                                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(
+                        "HTTP 407 Proxy Authentication Required — check proxy credentials"
+                            .to_string(),
+                    );
+                } else if status == StatusCode::PARTIAL_CONTENT {
+                    let mismatch_msg = if is_response_compressed(resp.headers()) {
+                        Some(
+                            "Proxy/server returned Content-Encoding compression on byte-range response"
+                                .to_string(),
+                        )
+                    } else {
+                        resp.headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range)
+                            .and_then(|c| c.start)
+                            .filter(|&s| s != req_start)
+                            .map(|got_start| {
                                 format!(
-                                    "Truncated partial chunk ({}/{} bytes)",
-                                    got, expected_len
+                                    "Proxy returned mismatched Content-Range start {got_start}, expected {req_start}"
                                 )
-                            } else {
-                                if got > written {
-                                    inner.record_bandwidth(got - written, t0.elapsed());
+                            })
+                    };
+                    if let Some(err_msg) = mismatch_msg {
+                        drop(resp);
+                        inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                        err_msg
+                    } else {
+                        match stream_response_into_active(
+                            inner,
+                            resp,
+                            active,
+                            stall_dur,
+                            seek_tok,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let got = active.current_len();
+                                if got < expected_len && attempt < max_attempts {
+                                    inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                                    format!(
+                                        "Truncated partial chunk ({}/{} bytes)",
+                                        got, expected_len
+                                    )
+                                } else {
+                                    if got > written {
+                                        inner.record_bandwidth(got - written, t0.elapsed());
+                                    }
+                                    let _ = epoch;
+                                    return Ok(());
                                 }
-                                let _ = epoch;
-                                return Ok(());
                             }
-                        }
-                        Err((e, stalled)) => {
-                            if e == "Cancelled" {
-                                return Err(e);
+                            Err((e, stalled)) => {
+                                if e == "Cancelled" {
+                                    return Err(e);
+                                }
+                                if stalled {
+                                    inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                                }
+                                inner.reconnects.fetch_add(1, Ordering::Relaxed);
+                                e
                             }
-                            if stalled {
-                                inner.stall_recoveries.fetch_add(1, Ordering::Relaxed);
-                            }
-                            inner.reconnects.fetch_add(1, Ordering::Relaxed);
-                            e
                         }
                     }
                 } else if status == StatusCode::OK {
@@ -927,7 +1024,8 @@ fn run_sequential_pump(inner: Arc<StreamInner>, mut resp: Response) {
 
             let resume_at = inner.downloaded_end.load(Ordering::Acquire);
             let req_url = inner.current_url();
-            let mut req = inner.client.get(&req_url);
+            let client = inner.current_client();
+            let mut req = client.get(&req_url).header(ACCEPT_ENCODING, "identity");
             if resume_at > 0 {
                 req = req.header(RANGE, format!("bytes={resume_at}-"));
                 if let Some(etag) = inner.current_etag() {
@@ -945,9 +1043,41 @@ fn run_sequential_pump(inner: Arc<StreamInner>, mut resp: Response) {
             match re_res {
                 Ok(new_resp) => {
                     let st = new_resp.status();
-                    if st == StatusCode::PARTIAL_CONTENT {
-                        skip_prefix = 0;
-                        resp = new_resp;
+                    if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                        *inner.fatal_error.lock().unwrap() = Some(
+                            "HTTP 407 Proxy Authentication Required on sequential reconnect"
+                                .to_string(),
+                        );
+                        inner.chunk_notify.notify_waiters();
+                        break;
+                    } else if st == StatusCode::PARTIAL_CONTENT {
+                        let cr_start = new_resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range)
+                            .and_then(|c| c.start);
+                        if is_response_compressed(new_resp.headers()) {
+                            continue;
+                        }
+                        match cr_start {
+                            Some(s) if s == resume_at => {
+                                skip_prefix = 0;
+                                resp = new_resp;
+                            }
+                            Some(0) if resume_at <= 32 * 1024 * 1024 => {
+                                skip_prefix = resume_at;
+                                resp = new_resp;
+                            }
+                            None => {
+                                skip_prefix = 0;
+                                resp = new_resp;
+                            }
+                            Some(_) => {
+                                // Mismatched range start from proxy: retry
+                                continue;
+                            }
+                        }
                     } else if st == StatusCode::OK {
                         if resume_at <= 32 * 1024 * 1024 {
                             skip_prefix = resume_at;
@@ -984,41 +1114,81 @@ fn run_sequential_pump(inner: Arc<StreamInner>, mut resp: Response) {
 }
 
 impl FastHttpStream {
-    pub fn open(url: &str, cfg: NetClientConfig) -> Result<Self, String> {
-        let client = build_http_client(&cfg)?;
+    pub fn open(url: &str, mut cfg: NetClientConfig) -> Result<Self, String> {
+        let mut client = build_http_client(&cfg)?;
         let chunk_size = cfg.chunk_size.clamp(16 * 1024, 8 * 1024 * 1024);
         let cancel = CancellationToken::new();
         let mut active_url = url.to_string();
+        let mut refreshes_used = 0u32;
+        let proxied = has_active_proxy(&cfg);
 
-        let (mut resp, first_chunk_elapsed) = shared_runtime().block_on(async {
-            let t0 = Instant::now();
-            let range_end = chunk_size.saturating_sub(1);
-            let r = client
-                .get(&active_url)
-                .header(RANGE, format!("bytes=0-{range_end}"))
-                .send()
-                .await
-                .map_err(|e| format!("HTTP GET {active_url} failed: {e}"))?;
-            Ok::<_, String>((r, t0))
-        })?;
-
-        if is_url_expired_status(resp.status()) {
-            if let Some(ref refresher) = cfg.url_refresher {
-                if let Some(fresh) = refresher(&active_url, resp.status().as_u16()) {
-                    if !fresh.is_empty() {
-                        active_url = fresh;
-                        resp = shared_runtime().block_on(async {
-                            let range_end = chunk_size.saturating_sub(1);
-                            client
-                                .get(&active_url)
-                                .header(RANGE, format!("bytes=0-{range_end}"))
-                                .send()
-                                .await
-                                .map_err(|e| format!("HTTP GET {active_url} failed: {e}"))
-                        })?;
+        let (mut resp, first_chunk_elapsed) = {
+            let mut attempt = 0u32;
+            let max_open_attempts = 3u32;
+            loop {
+                attempt += 1;
+                let range_end = chunk_size.saturating_sub(1);
+                let send_res = shared_runtime().block_on(async {
+                    let t0 = Instant::now();
+                    let r = client
+                        .get(&active_url)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .header(RANGE, format!("bytes=0-{range_end}"))
+                        .send()
+                        .await;
+                    (r, t0)
+                });
+                match send_res {
+                    (Ok(r), t0) => {
+                        let st = r.status();
+                        if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                            return Err(format!(
+                                "HTTP 407 Proxy Authentication Required opening {active_url} — check proxy credentials"
+                            ));
+                        }
+                        if is_url_expired_status(st) && refreshes_used < 2 {
+                            if let Some(ref refresher) = cfg.url_refresher {
+                                if let Some(fresh) = refresher(&active_url, st.as_u16()) {
+                                    if !fresh.is_empty() {
+                                        active_url = fresh;
+                                        refreshes_used += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if is_retryable_status(st) && attempt < max_open_attempts {
+                            let backoff = Duration::from_millis(150 * u64::from(attempt));
+                            shared_runtime().block_on(async { tokio::time::sleep(backoff).await });
+                            continue;
+                        }
+                        break (r, t0);
+                    }
+                    (Err(e), _) => {
+                        if proxied && !cfg.proxy_http1_only {
+                            log::debug!(
+                                "Proxy HTTP open error ({e}), switching client to HTTP/1.1 fallback"
+                            );
+                            cfg.proxy_http1_only = true;
+                            client = build_http_client(&cfg)?;
+                            continue;
+                        }
+                        if attempt < max_open_attempts {
+                            let backoff = Duration::from_millis(150 * u64::from(attempt));
+                            shared_runtime().block_on(async { tokio::time::sleep(backoff).await });
+                            continue;
+                        }
+                        return Err(format!("HTTP GET {active_url} failed: {e}"));
                     }
                 }
             }
+        };
+
+        // Pin post-redirect final URL immediately (Media3 / hls.js pattern) so subsequent
+        // range chunks do not bounce across geo-CDN redirectors or expiring tokens.
+        let redirected_url = resp.url().as_str().to_string();
+        if !redirected_url.is_empty() {
+            active_url = redirected_url;
         }
 
         if matches!(
@@ -1030,15 +1200,76 @@ impl FastHttpStream {
             resp = shared_runtime().block_on(async {
                 client
                     .get(&active_url)
+                    .header(ACCEPT_ENCODING, "identity")
                     .send()
                     .await
                     .map_err(|e| format!("HTTP GET (no-range fallback) {active_url} failed: {e}"))
             })?;
+            let rurl = resp.url().as_str().to_string();
+            if !rurl.is_empty() {
+                active_url = rurl;
+            }
         }
 
-        let status = resp.status();
+        if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            return Err(format!(
+                "HTTP 407 Proxy Authentication Required opening {active_url} — check proxy credentials"
+            ));
+        }
+
+        let mut status = resp.status();
         if !status.is_success() {
             return Err(format!("HTTP error status {status} opening {active_url}"));
+        }
+
+        let mut parsed_cr = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let mut is_compressed = is_response_compressed(resp.headers());
+
+        // CRITICAL PROXY FIX: If a proxy returned 206 Partial Content WITHOUT a valid known
+        // total size (`bytes 0-1048575/*` or stripped Content-Range), with start != 0, or with
+        // unexpected compression, DO NOT truncate the file at 1 MiB — re-open with an unbounded
+        // GET so the full media streams sequentially and preserves exact length.
+        if status == StatusCode::PARTIAL_CONTENT {
+            let valid_seekable_206 = !is_compressed
+                && parsed_cr
+                    .map(|c| c.total.is_some() && c.start == Some(0))
+                    .unwrap_or(false);
+            if !valid_seekable_206 {
+                drop(resp);
+                resp = shared_runtime().block_on(async {
+                    client
+                        .get(&active_url)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            format!("HTTP GET (unbounded fallback after incomplete 206) {active_url} failed: {e}")
+                        })
+                })?;
+                let rurl = resp.url().as_str().to_string();
+                if !rurl.is_empty() {
+                    active_url = rurl;
+                }
+                if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(format!(
+                        "HTTP 407 Proxy Authentication Required opening {active_url}"
+                    ));
+                }
+                status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("HTTP error status {status} opening {active_url}"));
+                }
+                parsed_cr = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range);
+                is_compressed = is_response_compressed(resp.headers());
+            }
         }
 
         let mime_type = resp
@@ -1054,18 +1285,22 @@ impl FastHttpStream {
             .and_then(strong_etag_only);
 
         let total_from_range = if status == StatusCode::PARTIAL_CONTENT {
-            resp.headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total)
+            parsed_cr.and_then(|c| c.total)
         } else {
             None
         };
-        let content_length = resp
+        let raw_content_length = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
+        // Media3 rule: if compressed (e.g. server ignored Accept-Encoding: identity),
+        // Content-Length is the compressed wire length, NOT uncompressed media bytes.
+        let sequential_total_size = if is_compressed {
+            None
+        } else {
+            reconcile_content_length(raw_content_length, parsed_cr.as_ref())
+        };
 
         let seek_cancel = cancel.child_token();
 
@@ -1120,7 +1355,7 @@ impl FastHttpStream {
                 let inner = Arc::new(StreamInner {
                     url: RwLock::new(active_url),
                     etag: RwLock::new(etag),
-                    client,
+                    client: RwLock::new(client),
                     cfg,
                     chunk_size,
                     total_size: Some(total),
@@ -1137,7 +1372,7 @@ impl FastHttpStream {
                     retries: AtomicU32::new(0),
                     reconnects: AtomicU32::new(0),
                     stall_recoveries: AtomicU32::new(0),
-                    url_refreshes: AtomicU32::new(0),
+                    url_refreshes: AtomicU32::new(refreshes_used),
                     seeks: AtomicU32::new(0),
                     closed: AtomicBool::new(false),
                     master_cancel: cancel,
@@ -1182,10 +1417,10 @@ impl FastHttpStream {
         let inner = Arc::new(StreamInner {
             url: RwLock::new(active_url),
             etag: RwLock::new(etag),
-            client,
+            client: RwLock::new(client),
             cfg,
             chunk_size,
-            total_size: content_length,
+            total_size: sequential_total_size,
             seekable: false,
             is_sequential: true,
             mime_type,
@@ -1199,7 +1434,7 @@ impl FastHttpStream {
             retries: AtomicU32::new(0),
             reconnects: AtomicU32::new(0),
             stall_recoveries: AtomicU32::new(0),
-            url_refreshes: AtomicU32::new(0),
+            url_refreshes: AtomicU32::new(refreshes_used),
             seeks: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             master_cancel: cancel,

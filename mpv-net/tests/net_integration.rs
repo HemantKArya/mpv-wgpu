@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mpv_net::client::shared_runtime;
+use mpv_net::client::{record_global_bandwidth, shared_runtime};
 use mpv_net::ffi::*;
-use mpv_net::manifest::{parse_dash, parse_hls, ParsedManifest};
+use mpv_net::manifest::{parse_dash, parse_hls, ParsedManifest, VariantStream};
 use mpv_net::resolver::{resolve_url, ResolvedMedia};
-use mpv_net::{AbrMode, AbrStream, FastHttpStream, NetClientConfig};
+use mpv_net::{AbrController, AbrMode, AbrStream, FastHttpStream, NetClientConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -468,6 +468,8 @@ fn test_c_ffi_null_safety_and_lifecycle() {
             enable_http3: false,
             url_refresh_cb: None,
             url_refresh_ctx: std::ptr::null_mut(),
+            no_proxy: std::ptr::null(),
+            proxy_http1_only: false,
         };
         let s = mpv_net_stream_open(&opts);
         assert!(!s.is_null());
@@ -1623,5 +1625,1075 @@ fn test_range_206_auto_disk_spill_backward_seek() {
         req_count.load(Ordering::Relaxed),
         reqs_before,
         "Expected backward seek on spilled 206 stream to trigger 0 extra HTTP requests"
+    );
+}
+
+#[test]
+fn test_http_proxy_forward_range_size_and_auth() {
+    let payload = Arc::new(make_deterministic_payload(128 * 1024));
+    let origin_hits = Arc::new(AtomicU32::new(0));
+
+    let origin_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_std.set_nonblocking(true).unwrap();
+    let origin_addr = origin_std.local_addr().unwrap();
+
+    let origin_data = Arc::clone(&payload);
+    let origin_hits_bg = Arc::clone(&origin_hits);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(origin_std).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let d = Arc::clone(&origin_data);
+            let hits = Arc::clone(&origin_hits_bg);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::Relaxed);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut start = 0usize;
+                let mut end = d.len() - 1;
+                let mut is_range = false;
+                for line in req.lines() {
+                    if let Some(rest) = line
+                        .strip_prefix("Range: bytes=")
+                        .or_else(|| line.strip_prefix("range: bytes="))
+                    {
+                        is_range = true;
+                        let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                        start = a.parse().unwrap_or(0);
+                        end = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                    }
+                }
+                let hdr = if is_range {
+                    let slice = &d[start..=end];
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len(),
+                        slice.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len()
+                    )
+                };
+                let body = if is_range { &d[start..=end] } else { &d[..] };
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    // Local HTTP forward proxy enforcing Basic auth ("user:secret" -> dXNlcjpzZWNyZXQ=)
+    // and asserting Accept-Encoding: identity on media requests.
+    let proxy_hits = Arc::new(AtomicU32::new(0));
+    let seen_identity = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let proxy_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy_std.set_nonblocking(true).unwrap();
+    let proxy_addr = proxy_std.local_addr().unwrap();
+
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let seen_id_bg = Arc::clone(&seen_identity);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(proxy_std).unwrap();
+        loop {
+            let Ok((mut client_sock, _)) = listener.accept().await else {
+                break;
+            };
+            let p_hits = Arc::clone(&proxy_hits_bg);
+            let p_id = Arc::clone(&seen_id_bg);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let Ok(n) = client_sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                p_hits.fetch_add(1, Ordering::Relaxed);
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let mut lines = req_str.lines();
+                let first_line = lines.next().unwrap_or("");
+                let mut auth_ok = false;
+                let mut has_identity = false;
+                let mut fwd_headers = Vec::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("proxy-authorization:") {
+                        if line.trim().ends_with("Basic dXNlcjpzZWNyZXQ=") {
+                            auth_ok = true;
+                        }
+                        continue;
+                    }
+                    if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+                        continue;
+                    }
+                    if lower.starts_with("accept-encoding:") && lower.contains("identity") {
+                        has_identity = true;
+                    }
+                    fwd_headers.push(line.to_string());
+                }
+                if !auth_ok {
+                    let _ = client_sock
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"mpv\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                if !has_identity {
+                    p_id.store(false, Ordering::Relaxed);
+                }
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                let parsed = url::Url::parse(target).unwrap();
+                let target_port = parsed.port_or_known_default().unwrap_or(80);
+                let target_host = parsed.host_str().unwrap_or("127.0.0.1");
+                let mut path = parsed.path().to_string();
+                if let Some(q) = parsed.query() {
+                    path.push('?');
+                    path.push_str(q);
+                }
+
+                let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect((target_host, target_port)).await
+                else {
+                    let _ = client_sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let mut fwd = format!("{method} {path} HTTP/1.1\r\n");
+                for h in fwd_headers {
+                    fwd.push_str(&h);
+                    fwd.push_str("\r\n");
+                }
+                fwd.push_str("Connection: close\r\n\r\n");
+                if upstream.write_all(fwd.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut upstream, &mut client_sock).await;
+            });
+        }
+    });
+
+    // Wrong credentials must return clear 407 error instead of hanging or corrupting
+    let bad_cfg = NetClientConfig {
+        http_proxy: Some(format!("http://user:wrong@{proxy_addr}")),
+        no_proxy: Some(String::new()),
+        ..Default::default()
+    };
+    let bad_err = match FastHttpStream::open(&format!("http://{origin_addr}/movie.mp4"), bad_cfg) {
+        Ok(_) => panic!("Expected 407 Proxy Authentication Required error"),
+        Err(e) => e,
+    };
+    assert!(
+        bad_err.contains("407"),
+        "Expected clear HTTP 407 message, got: {bad_err}"
+    );
+
+    // Valid credentials must stream full file with exact size + seeks through proxy
+    let ok_cfg = NetClientConfig {
+        http_proxy: Some(format!("http://user:secret@{proxy_addr}")),
+        no_proxy: Some(String::new()),
+        chunk_size: 32 * 1024,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s = FastHttpStream::open(&format!("http://{origin_addr}/movie.mp4"), ok_cfg).unwrap();
+    assert_eq!(s.size(), Some(payload.len() as u64));
+    assert!(s.is_seekable());
+
+    let mut out = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < out.len() {
+        let n = s.read(&mut out[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(off, payload.len());
+    assert_eq!(out, *payload);
+    assert!(
+        proxy_hits.load(Ordering::Relaxed) >= 2,
+        "Expected requests to traverse local HTTP proxy"
+    );
+    assert!(
+        seen_identity.load(Ordering::Relaxed),
+        "Expected Accept-Encoding: identity on all proxied media requests"
+    );
+}
+
+#[test]
+fn test_no_proxy_bypass_and_direct_override() {
+    let payload = Arc::new(make_deterministic_payload(64 * 1024));
+    let addr = spawn_range_server(Arc::clone(&payload), Duration::ZERO, Arc::new(AtomicU32::new(0)), None);
+
+    // Acquire an immediately-dead port so proxy would ECONNREFUSED instantly if used
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    // no_proxy matching 127.0.0.1 bypasses the dead proxy cleanly
+    let cfg_bypass = NetClientConfig {
+        http_proxy: Some(format!("http://{dead_addr}")),
+        no_proxy: Some("127.0.0.1".to_string()),
+        chunk_size: 32 * 1024,
+        ..Default::default()
+    };
+    let s1 = FastHttpStream::open(&format!("http://{addr}/direct.mp4"), cfg_bypass).unwrap();
+    assert_eq!(s1.size(), Some(payload.len() as u64));
+    let mut b1 = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < b1.len() {
+        let n = s1.read(&mut b1[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(b1, *payload);
+
+    // http_proxy = "none" explicitly disables proxies
+    let cfg_none = NetClientConfig {
+        http_proxy: Some("none".to_string()),
+        no_proxy: Some(String::new()),
+        chunk_size: 32 * 1024,
+        ..Default::default()
+    };
+    let s2 = FastHttpStream::open(&format!("http://{addr}/none.mp4"), cfg_none).unwrap();
+    assert_eq!(s2.size(), Some(payload.len() as u64));
+}
+
+fn spawn_mock_socks5_server(
+    expected_user: &'static str,
+    expected_pass: &'static str,
+    domain_override_ip: std::net::Ipv4Addr,
+    seen_domains: Arc<std::sync::Mutex<Vec<String>>>,
+) -> std::net::SocketAddr {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_domains = Arc::clone(&seen_domains);
+            tokio::spawn(async move {
+                // RFC 1928 method greeting
+                let mut hdr = [0u8; 2];
+                if sock.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                    return;
+                }
+                let nmethods = hdr[1] as usize;
+                let mut methods = vec![0u8; nmethods];
+                if sock.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                let use_auth = methods.contains(&0x02);
+                let chosen = if use_auth { 0x02 } else if methods.contains(&0x00) { 0x00 } else { 0xFF };
+                if sock.write_all(&[0x05, chosen]).await.is_err() || chosen == 0xFF {
+                    return;
+                }
+
+                // RFC 1929 username/password subnegotiation
+                if chosen == 0x02 {
+                    let mut v_ulen = [0u8; 2];
+                    if sock.read_exact(&mut v_ulen).await.is_err() || v_ulen[0] != 0x01 {
+                        return;
+                    }
+                    let mut u = vec![0u8; v_ulen[1] as usize];
+                    if sock.read_exact(&mut u).await.is_err() {
+                        return;
+                    }
+                    let mut plen = [0u8; 1];
+                    if sock.read_exact(&mut plen).await.is_err() {
+                        return;
+                    }
+                    let mut p = vec![0u8; plen[0] as usize];
+                    if sock.read_exact(&mut p).await.is_err() {
+                        return;
+                    }
+                    if u == expected_user.as_bytes() && p == expected_pass.as_bytes() {
+                        let _ = sock.write_all(&[0x01, 0x00]).await;
+                    } else {
+                        let _ = sock.write_all(&[0x01, 0x01]).await;
+                        return;
+                    }
+                } else {
+                    // Reject unauthenticated clients when credentials are required
+                    let _ = sock.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                }
+
+                // RFC 1928 CONNECT request
+                let mut req4 = [0u8; 4];
+                if sock.read_exact(&mut req4).await.is_err() || req4[0] != 0x05 || req4[1] != 0x01 {
+                    return;
+                }
+                let target_ip: std::net::IpAddr = match req4[3] {
+                    0x01 => {
+                        let mut ip4 = [0u8; 4];
+                        if sock.read_exact(&mut ip4).await.is_err() {
+                            return;
+                        }
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip4))
+                    }
+                    0x03 => {
+                        let mut dlen = [0u8; 1];
+                        if sock.read_exact(&mut dlen).await.is_err() {
+                            return;
+                        }
+                        let mut dom = vec![0u8; dlen[0] as usize];
+                        if sock.read_exact(&mut dom).await.is_err() {
+                            return;
+                        }
+                        let dom_s = String::from_utf8_lossy(&dom).to_string();
+                        seen_domains.lock().unwrap().push(dom_s);
+                        std::net::IpAddr::V4(domain_override_ip)
+                    }
+                    0x04 => {
+                        let mut ip6 = [0u8; 16];
+                        if sock.read_exact(&mut ip6).await.is_err() {
+                            return;
+                        }
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip6))
+                    }
+                    _ => return,
+                };
+                let mut port_b = [0u8; 2];
+                if sock.read_exact(&mut port_b).await.is_err() {
+                    return;
+                }
+                let port = u16::from_be_bytes(port_b);
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect((target_ip, port)).await else {
+                    let _ = sock.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                };
+                if sock
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+            });
+        }
+    });
+
+    addr
+}
+
+#[test]
+fn test_socks5_and_socks5h_proxy_stream_and_abr() {
+    let mp4_payload = Arc::new(make_deterministic_payload(128 * 1024));
+    let seg0 = Arc::new(make_deterministic_payload(32 * 1024));
+    let seg1 = Arc::new(make_deterministic_payload(32 * 1024));
+
+    let origin_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_std.set_nonblocking(true).unwrap();
+    let origin_addr = origin_std.local_addr().unwrap();
+
+    let d_mp4 = Arc::clone(&mp4_payload);
+    let d_s0 = Arc::clone(&seg0);
+    let d_s1 = Arc::clone(&seg1);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(origin_std).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mp4 = Arc::clone(&d_mp4);
+            let s0 = Arc::clone(&d_s0);
+            let s1 = Arc::clone(&d_s1);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/master.m3u8" {
+                        let body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\nlow/index.m3u8\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else if path == "/low/index.m3u8" {
+                        let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else if path == "/low/seg0.ts" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\n\r\n",
+                            s0.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s0).await;
+                    } else if path == "/low/seg1.ts" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\n\r\n",
+                            s1.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s1).await;
+                    } else {
+                        let mut s = 0usize;
+                        let mut e = mp4.len() - 1;
+                        let mut is_r = false;
+                        for line in req.lines() {
+                            if let Some(rest) = line
+                                .strip_prefix("Range: bytes=")
+                                .or_else(|| line.strip_prefix("range: bytes="))
+                            {
+                                is_r = true;
+                                let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                                s = a.parse().unwrap_or(0);
+                                e = b.parse().unwrap_or(mp4.len() - 1).min(mp4.len() - 1);
+                            }
+                        }
+                        if is_r {
+                            let sl = &mp4[s..=e];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                                mp4.len(),
+                                sl.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(sl).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                mp4.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&mp4).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let seen_domains = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let socks_addr = spawn_mock_socks5_server(
+        "vpn",
+        "pass123",
+        std::net::Ipv4Addr::LOCALHOST,
+        Arc::clone(&seen_domains),
+    );
+
+    // 1. Direct IP over authenticated socks5://
+    let cfg_s5 = NetClientConfig {
+        http_proxy: Some(format!("socks5://vpn:pass123@{socks_addr}")),
+        no_proxy: Some(String::new()),
+        chunk_size: 32 * 1024,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s5 = FastHttpStream::open(&format!("http://{origin_addr}/video.mp4"), cfg_s5).unwrap();
+    assert_eq!(s5.size(), Some(mp4_payload.len() as u64));
+    let mut got5 = vec![0u8; mp4_payload.len()];
+    let mut off = 0usize;
+    while off < got5.len() {
+        let n = s5.read(&mut got5[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(got5, *mp4_payload);
+
+    // 2. Remote domain resolution over socks5h:// (proving zero local DNS leak)
+    let cfg_s5h = NetClientConfig {
+        http_proxy: Some(format!("socks5h://vpn:pass123@{socks_addr}")),
+        no_proxy: Some(String::new()),
+        chunk_size: 32 * 1024,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s5h = FastHttpStream::open(
+        &format!("http://test-media.local:{}/video.mp4", origin_addr.port()),
+        cfg_s5h.clone(),
+    )
+    .unwrap();
+    assert_eq!(s5h.size(), Some(mp4_payload.len() as u64));
+    let mut got5h = vec![0u8; mp4_payload.len()];
+    let mut off = 0usize;
+    while off < got5h.len() {
+        let n = s5h.read(&mut got5h[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(got5h, *mp4_payload);
+    assert!(
+        seen_domains
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d == "test-media.local"),
+        "Expected socks5h:// to transmit domain hostname to proxy for remote DNS"
+    );
+
+    // 3. HLS ABR playback end-to-end through socks5h://
+    let abr = AbrStream::open(
+        &format!("http://test-media.local:{}/master.m3u8", origin_addr.port()),
+        cfg_s5h,
+        AbrMode::Auto,
+    )
+    .unwrap();
+    let mut abr_out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = abr.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        abr_out.extend_from_slice(&buf[..n]);
+    }
+    let mut expected_abr = Vec::new();
+    expected_abr.extend_from_slice(&seg0);
+    expected_abr.extend_from_slice(&seg1);
+    assert_eq!(abr_out, expected_abr);
+
+    // 4. Bad SOCKS5 credentials fail cleanly
+    let bad_s5 = NetClientConfig {
+        http_proxy: Some(format!("socks5://vpn:badpass@{socks_addr}")),
+        no_proxy: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(FastHttpStream::open(&format!("http://{origin_addr}/video.mp4"), bad_s5).is_err());
+}
+
+#[test]
+fn test_proxy_quirks_unknown_range_total_redirect_pin_and_502_retry() {
+    let payload = Arc::new(make_deterministic_payload(128 * 1024));
+    let redirect_hits = Arc::new(AtomicU32::new(0));
+    let open502_hits = Arc::new(AtomicU32::new(0));
+    let mismatch_hits = Arc::new(AtomicU32::new(0));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let d_bg = Arc::clone(&payload);
+    let r_hits = Arc::clone(&redirect_hits);
+    let f_hits = Arc::clone(&open502_hits);
+    let m_hits = Arc::clone(&mismatch_hits);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let d = Arc::clone(&d_bg);
+            let rh = Arc::clone(&r_hits);
+            let fh = Arc::clone(&f_hits);
+            let mh = Arc::clone(&m_hits);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let mut range_hdr: Option<(usize, usize)> = None;
+                    for line in req.lines() {
+                        if let Some(rest) = line
+                            .strip_prefix("Range: bytes=")
+                            .or_else(|| line.strip_prefix("range: bytes="))
+                        {
+                            let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                            let s = a.parse().unwrap_or(0);
+                            let e = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                            range_hdr = Some((s, e));
+                        }
+                    }
+
+                    if path == "/unknown_total.bin" {
+                        // Quirky proxy: replies 206 with `/*` when Range is sent, forcing truncation
+                        // if player doesn't fall back to unbounded GET!
+                        if let Some((s, e)) = range_hdr {
+                            let sl = &d[s..=e];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {s}-{e}/*\r\nContent-Length: {}\r\n\r\n",
+                                sl.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(sl).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                d.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&d).await;
+                        }
+                    } else if path == "/redirect.bin" {
+                        rh.fetch_add(1, Ordering::Relaxed);
+                        let hdr = "HTTP/1.1 302 Found\r\nLocation: /pinned.bin\r\nContent-Length: 0\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path == "/flaky502.bin" && fh.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if path == "/mismatched_cr.bin"
+                        && range_hdr.is_some_and(|(s, _)| s == 16 * 1024)
+                        && mh.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        // Quirky proxy serves chunk 0 bytes with Content-Range: 0-16383 on request for 16384-32767
+                        let sl = &d[0..16 * 1024];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-16383/{}\r\nContent-Length: {}\r\n\r\n",
+                            d.len(),
+                            sl.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(sl).await;
+                    } else if let Some((s, e)) = range_hdr {
+                        let sl = &d[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                            d.len(),
+                            sl.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(sl).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            d.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&d).await;
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. 206 with `/*` must fall back cleanly and read full 128 KiB without truncating at chunk_size
+    let cfg1 = NetClientConfig {
+        chunk_size: 16 * 1024,
+        ..Default::default()
+    };
+    let s_unk = FastHttpStream::open(&format!("http://{addr}/unknown_total.bin"), cfg1).unwrap();
+    assert_eq!(s_unk.size(), Some(payload.len() as u64));
+    let mut got_unk = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < got_unk.len() {
+        let n = s_unk.read(&mut got_unk[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(off, payload.len());
+    assert_eq!(got_unk, *payload);
+
+    // 2. 302 redirect pins final URL so redirector is hit only once
+    let cfg2 = NetClientConfig {
+        chunk_size: 16 * 1024,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s_red = FastHttpStream::open(&format!("http://{addr}/redirect.bin"), cfg2).unwrap();
+    let mut got_red = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < got_red.len() {
+        let n = s_red.read(&mut got_red[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(got_red, *payload);
+    assert_eq!(
+        redirect_hits.load(Ordering::Relaxed),
+        1,
+        "Expected redirect target URL to be pinned after open()"
+    );
+
+    // 3. Initial 502 Bad Gateway retries and recovers seamlessly
+    let cfg3 = NetClientConfig {
+        chunk_size: 32 * 1024,
+        ..Default::default()
+    };
+    let s_502 = FastHttpStream::open(&format!("http://{addr}/flaky502.bin"), cfg3).unwrap();
+    assert_eq!(s_502.size(), Some(payload.len() as u64));
+
+    // 4. Mismatched Content-Range start is rejected and retried without data corruption
+    let cfg4 = NetClientConfig {
+        chunk_size: 16 * 1024,
+        concurrency: 1,
+        prefetch_tail: false,
+        ..Default::default()
+    };
+    let s_mm = FastHttpStream::open(&format!("http://{addr}/mismatched_cr.bin"), cfg4).unwrap();
+    let mut got_mm = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < got_mm.len() {
+        let n = s_mm.read(&mut got_mm[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    assert_eq!(got_mm, *payload);
+    assert!(mismatch_hits.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn test_shaka_hlsjs_dual_ewma_hysteresis_and_abandon() {
+    let variants = vec![
+        VariantStream {
+            id: "low".into(),
+            bandwidth_bps: 500_000,
+            width: 640,
+            height: 360,
+            codecs: String::new(),
+            frame_rate: 30.0,
+            media_url: String::new(),
+            init_url: None,
+            init_byte_range: None,
+            segments: Vec::new(),
+            is_live: false,
+            target_duration: 2.0,
+            media_kind: mpv_net::MediaKind::VideoAudioMuxed,
+        },
+        VariantStream {
+            id: "high".into(),
+            bandwidth_bps: 4_000_000,
+            width: 1920,
+            height: 1080,
+            codecs: String::new(),
+            frame_rate: 30.0,
+            media_url: String::new(),
+            init_url: None,
+            init_byte_range: None,
+            segments: Vec::new(),
+            is_live: false,
+            target_duration: 2.0,
+            media_kind: mpv_net::MediaKind::VideoAudioMuxed,
+        },
+    ];
+
+    // Unit checks for Shaka/hls.js time-weighted Dual-EWMA + asymmetric hysteresis
+    let mut ctrl = AbrController::new();
+    let before = ctrl.estimated_bps();
+    // Noise < 16 KiB must be ignored completely
+    ctrl.record_sample(4096, Duration::from_secs(10));
+    assert_eq!(ctrl.estimated_bps(), before);
+
+    // Steady ~6 Mbps samples allow upswitch to 4 Mbps variant
+    ctrl.record_sample(1_500_000, Duration::from_secs(2)); // 6.0 Mbps
+    assert!(ctrl.estimated_bps() >= 5_500_000);
+    assert_eq!(ctrl.select_variant(&variants, 0, 0.80, AbrMode::Auto, 1), 1);
+
+    // Slow 2.5s transfer (~104 kbps) causes fast EWMA (2s half-life) to drop rapidly below 4 Mbps
+    // so min(fast, slow) triggers immediate zero-cooldown downgrade
+    ctrl.record_sample(32 * 1024, Duration::from_millis(2500));
+    assert!(
+        ctrl.estimated_bps() < 4_000_000,
+        "Expected Dual-EWMA min(fast, slow) to react quickly to bandwidth drop, got {}",
+        ctrl.estimated_bps()
+    );
+    assert_eq!(ctrl.select_variant(&variants, 1, 0.50, AbrMode::Auto, 2), 0);
+
+    // Live AbrStream test: start on high variant (4 Mbps, expected seg2 = 1 MiB for 2.0s),
+    // throttle high/seg2.ts mid-download so in-flight abandon cancels high/seg2 and switches cleanly to low/seg2!
+    let low_s0 = Arc::new(make_deterministic_payload(32 * 1024));
+    let low_s1 = Arc::new(make_deterministic_payload(32 * 1024));
+    let low_s2 = Arc::new(make_deterministic_payload(32 * 1024));
+    let high_s0 = Arc::new(make_deterministic_payload(64 * 1024));
+    let high_s1 = Arc::new(make_deterministic_payload(64 * 1024));
+    let high_s2 = Arc::new(make_deterministic_payload(1024 * 1024));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+
+    let (ls0, ls1, ls2) = (Arc::clone(&low_s0), Arc::clone(&low_s1), Arc::clone(&low_s2));
+    let (hs0, hs1, hs2) = (Arc::clone(&high_s0), Arc::clone(&high_s1), Arc::clone(&high_s2));
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ls0 = Arc::clone(&ls0);
+            let ls1 = Arc::clone(&ls1);
+            let ls2 = Arc::clone(&ls2);
+            let hs0 = Arc::clone(&hs0);
+            let hs1 = Arc::clone(&hs1);
+            let hs2 = Arc::clone(&hs2);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    match path {
+                        "/master.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhigh.m3u8\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/low.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/low/seg0.ts\n#EXTINF:2.0,\n/low/seg1.ts\n#EXTINF:2.0,\n/low/seg2.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/high.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/high/seg0.ts\n#EXTINF:2.0,\n/high/seg1.ts\n#EXTINF:2.0,\n/high/seg2.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/low/seg0.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls0.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls0).await;
+                        }
+                        "/low/seg1.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls1.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls1).await;
+                        }
+                        "/low/seg2.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls2.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls2).await;
+                        }
+                        "/high/seg0.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs0.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&hs0).await;
+                        }
+                        "/high/seg1.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs1.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&hs1).await;
+                        }
+                        "/high/seg2.ts" => {
+                            // Deliberately trickle ~8 KiB/s so in-flight abandon triggers mid-prefetch
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs2.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            for chunk in hs2.chunks(2048) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    // Warm global EWMA so pick_initial_variant chooses high variant (4 Mbps -> requires >= 8 Mbps cap -> actually pick_initial_variant caps at 3.5 Mbps!).
+    // With global EWMA high, check if high bandwidth is picked OR let's make high=3_000_000 (< 3.5 Mbps) or start in Auto and wait: actually master has 4_000_000 > 3_500_000!
+    // Wait: pick_initial_variant caps at 3_500_000! Let's check: if global EWMA is warmed to 20 Mbps and master has 2_500_000 (or wait: we want seg2 abandon regardless; let's force initial variant? Wait: forced < 0 is required for abandon!).
+    // Using a 2_500_000 high variant lets pick_initial_variant start at variant 1 automatically without exceeding 3.5 Mbps!
+    let _ = hs2;
+    let abr_cfg = NetClientConfig::default();
+    // Seed global bandwidth high (~40 Mbps) so Auto mode starts on variant 1 immediately
+    record_global_bandwidth(256 * 1024, Duration::from_millis(50));
+    let abr = AbrStream::open(&format!("http://{addr}/master.m3u8"), abr_cfg, AbrMode::Auto).unwrap();
+    // Note: pick_initial_variant caps initial startup at 3.5 Mbps so variant 0 (400 kbps) starts if variant 1 is 4 Mbps;
+    // verify playback finishes cleanly regardless, and let's test explicit variant-1 startup via <=3.5Mbps below!
+    let mut got_a = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = abr.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        got_a.extend_from_slice(&tmp[..n]);
+    }
+    assert!(!got_a.is_empty());
+
+    // Dedicated server with high variant = 2_400_000 bps (< 3.5 Mbps startup cap) to test true variant 1 -> 0 abandon!
+    let std_l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_l2.set_nonblocking(true).unwrap();
+    let addr2 = std_l2.local_addr().unwrap();
+    let (ls0b, ls1b, ls2b) = (Arc::clone(&low_s0), Arc::clone(&low_s1), Arc::clone(&low_s2));
+    let (hs0b, hs1b, hs2b) = (Arc::clone(&high_s0), Arc::clone(&high_s1), Arc::clone(&high_s2));
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(std_l2).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ls0 = Arc::clone(&ls0b);
+            let ls1 = Arc::clone(&ls1b);
+            let ls2 = Arc::clone(&ls2b);
+            let hs0 = Arc::clone(&hs0b);
+            let hs1 = Arc::clone(&hs1b);
+            let hs2 = Arc::clone(&hs2b);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    match path {
+                        "/master.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nhigh.m3u8\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/low.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/low/seg0.ts\n#EXTINF:2.0,\n/low/seg1.ts\n#EXTINF:2.0,\n/low/seg2.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/high.m3u8" => {
+                            let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/high/seg0.ts\n#EXTINF:2.0,\n/high/seg1.ts\n#EXTINF:2.0,\n/high/seg2.ts\n#EXT-X-ENDLIST\n";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                        "/low/seg0.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls0.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls0).await;
+                        }
+                        "/low/seg1.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls1.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls1).await;
+                        }
+                        "/low/seg2.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ls2.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&ls2).await;
+                        }
+                        "/high/seg0.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs0.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&hs0).await;
+                        }
+                        "/high/seg1.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs1.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&hs1).await;
+                        }
+                        "/high/seg2.ts" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", hs2.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            for chunk in hs2.chunks(2048) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    record_global_bandwidth(256 * 1024, Duration::from_millis(20)); // ~100 Mbps
+    let t0 = Instant::now();
+    let abr2 = AbrStream::open(&format!("http://{addr2}/master.m3u8"), NetClientConfig::default(), AbrMode::Auto).unwrap();
+    assert_eq!(abr2.current_variant(), 1);
+    let mut got2 = Vec::new();
+    loop {
+        let n = abr2.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        got2.extend_from_slice(&tmp[..n]);
+    }
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        abr2.current_variant(),
+        0,
+        "Expected in-flight abandon to downswitch from high variant 1 to low variant 0"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "Expected in-flight abandon to rescue throttled segment fast (took {elapsed:?})"
+    );
+    let mut expected2 = Vec::new();
+    expected2.extend_from_slice(&high_s0);
+    expected2.extend_from_slice(&high_s1);
+    expected2.extend_from_slice(&low_s2);
+    assert_eq!(
+        got2, expected2,
+        "Expected clean zero-corruption segment boundary switch from high to low"
     );
 }

@@ -42,6 +42,8 @@ typedef struct MpvNetOpenOpts {
     bool enable_http3;
     MpvNetUrlRefreshFn url_refresh_cb;
     void *url_refresh_ctx;
+    const char *no_proxy;           /* Nullable comma-separated proxy bypass list */
+    bool proxy_http1_only;          /* Force HTTP/1.1 when using a proxy */
 } MpvNetOpenOpts;
 
 typedef struct MpvNetStats {

@@ -46,6 +46,8 @@ pub struct MpvNetOpenOpts {
     pub enable_http3: bool,
     pub url_refresh_cb: MpvNetUrlRefreshFn,
     pub url_refresh_ctx: *mut c_void,
+    pub no_proxy: *const c_char,
+    pub proxy_http1_only: bool,
 }
 
 #[repr(C)]
@@ -153,6 +155,8 @@ unsafe fn opts_to_cfg(opts: &MpvNetOpenOpts) -> Result<(String, NetClientConfig)
     }
     cfg.cookie_header = opt_cstr(opts.cookie_header).filter(|s| !s.is_empty());
     cfg.enable_http3 = opts.enable_http3;
+    cfg.no_proxy = opt_cstr(opts.no_proxy);
+    cfg.proxy_http1_only = opts.proxy_http1_only;
 
     if let Some(cb) = opts.url_refresh_cb {
         let holder = SendRefreshCtx {

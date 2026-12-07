@@ -105,6 +105,17 @@ struct fasthttp_priv {
     atomic_bool cancelled;
 };
 
+static bool is_socks_proxy_url(const char *p)
+{
+    if (!p)
+        return false;
+    bstr s = bstr_strip(bstr0(p));
+    return bstr_case_startswith(s, bstr0("socks5h://")) ||
+           bstr_case_startswith(s, bstr0("socks5://")) ||
+           bstr_case_startswith(s, bstr0("socks4a://")) ||
+           bstr_case_startswith(s, bstr0("socks4://"));
+}
+
 static bool is_manifest_url(const char *url)
 {
     if (!url)
@@ -502,6 +513,8 @@ static int open_f(struct stream *s)
         .enable_http3 = opts->http3,
         .url_refresh_cb = NULL,
         .url_refresh_ctx = NULL,
+        .no_proxy = net_opts ? net_opts->no_proxy : NULL,
+        .proxy_http1_only = net_opts ? net_opts->http_proxy_http1 : false,
     };
 
     MpvNetStream *ns = NULL;
@@ -544,7 +557,14 @@ static int open_f(struct stream *s)
         ns = mpv_net_stream_open(&open_opts);
     talloc_free(tmp);
 
+    bool is_socks = net_opts && is_socks_proxy_url(net_opts->http_proxy);
+
     if (!ns && !abr) {
+        if (is_socks) {
+            MP_ERR(s, "[fasthttp] SOCKS proxy open failed (%s); refusing direct lavf fallback to prevent IP/DNS leak\n",
+                   mpv_net_last_error());
+            return STREAM_ERROR;
+        }
         MP_VERBOSE(s, "[fasthttp] open failed (%s), falling back to lavf\n",
                    mpv_net_last_error());
         return STREAM_NO_MATCH;
@@ -775,6 +795,10 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         .max_disk_cache_bytes = 0,
         .cookie_header = cookie_hdr,
         .enable_http3 = http3,
+        .url_refresh_cb = NULL,
+        .url_refresh_ctx = NULL,
+        .no_proxy = net_opts ? net_opts->no_proxy : NULL,
+        .proxy_http1_only = net_opts ? net_opts->http_proxy_http1 : false,
     };
 
     MpvNetStream *ns = mpv_net_stream_open(&open_opts);
