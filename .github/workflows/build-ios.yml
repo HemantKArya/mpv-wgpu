@@ -83,20 +83,22 @@ jobs:
           COMMON_FLAGS="-arch ${{ matrix.arch }} -isysroot $SDKROOT ${{ matrix.min_flag }} -O2"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-          export IPHONEOS_DEPLOYMENT_TARGET="${{ env.IOS_DEPLOYMENT_TARGET }}"
 
           cat > "$PREFIX/cross.meson" <<EOF
           [binaries]
           c = '$CC'
           cpp = '$CXX'
+          objc = '$CC'
           ar = '$AR'
           strip = '$STRIP'
           pkg-config = 'pkg-config'
           [built-in options]
-          c_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
-          cpp_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
-          c_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
-          cpp_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}']
+          c_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-I$PREFIX/include']
+          cpp_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-I$PREFIX/include']
+          objc_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-I$PREFIX/include']
+          c_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-L$PREFIX/lib']
+          cpp_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-L$PREFIX/lib']
+          objc_link_args = ['-arch', '${{ matrix.arch }}', '-isysroot', '$SDKROOT', '${{ matrix.min_flag }}', '-L$PREFIX/lib']
           [host_machine]
           system = 'darwin'
           subsystem = '${{ matrix.subsystem }}'
@@ -166,11 +168,15 @@ jobs:
         run: |
           set -euo pipefail
           SDKROOT="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)"
+          CC_IOS="$(xcrun --sdk ${{ matrix.sdk }} -f clang)"
+          AR_IOS="$(xcrun --sdk ${{ matrix.sdk }} -f ar)"
           PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
+          RUST_ENV_LOWER="$(echo "${{ matrix.rust_target }}" | tr '-' '_')"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-          export SDKROOT
-          export IPHONEOS_DEPLOYMENT_TARGET="${{ env.IOS_DEPLOYMENT_TARGET }}"
+          export "CC_${RUST_ENV_LOWER}=$CC_IOS"
+          export "AR_${RUST_ENV_LOWER}=$AR_IOS"
+          export "CFLAGS_${RUST_ENV_LOWER}=-arch ${{ matrix.arch }} -isysroot $SDKROOT ${{ matrix.min_flag }}"
 
           meson setup mpv/build mpv \
             --cross-file "$PREFIX/cross.meson" \
@@ -185,8 +191,7 @@ jobs:
             -Dswift-build=disabled \
             -Dlua=disabled \
             -Djavascript=disabled \
-            -Dmanpage-build=disabled \
-            -Dc_args="-I$PREFIX/include"
+            -Dmanpage-build=disabled
           meson compile -C mpv/build
 
       - name: Package & verify iOS SDK archive
