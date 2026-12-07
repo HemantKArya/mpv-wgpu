@@ -183,9 +183,15 @@ def main() -> int:
             continue
         visited_bins.add(norm_current)
 
+        current_base = os.path.basename(current).lower()
         for dep in get_pe_imports(current):
             dep_lower = dep.lower()
             if dep_lower in root_names:
+                continue
+            # Some DLLs (e.g. Rust cdylibs like libdovi.dll / librav1e.dll) embed their own
+            # export name without the "lib" prefix (dovi.dll / rav1e.dll) which PE dumpers
+            # list as a "DLL Name"; that is a self-reference, not a real dependency.
+            if dep_lower == current_base or f"lib{dep_lower}" == current_base:
                 continue
             if dep_lower in dll_map:
                 src_path = dll_map[dep_lower]

@@ -191,6 +191,9 @@ for dll_path in sorted(glob.glob(os.path.join(bin_dir, "*.dll"))):
         sys.exit(2)
     for dep in re.findall(r"DLL Name:\s*(\S+)", res.stdout, flags=re.IGNORECASE):
         dl = dep.lower()
+        own = os.path.basename(dll_path).lower()
+        if dl == own or f"lib{dl}" == own:
+            continue
         if dl in present or dl in sys_dlls or dl.startswith(("api-ms-win-", "ext-ms-win-")):
             continue
         if sys_root and os.path.isfile(os.path.join(sys_root, "System32", dl)):
