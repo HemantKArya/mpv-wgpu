@@ -46,6 +46,7 @@
 #include "common/stats.h"
 #include "filters/f_decoder_wrapper.h"
 #include "command.h"
+#include "seek_preview.h"
 #include "osdep/als.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
@@ -1565,6 +1566,20 @@ static int mp_property_playback_abort(void *ctx, struct m_property *prop,
 {
     MPContext *mpctx = ctx;
     return m_property_bool_ro(action, arg, !mpctx->playing || mpctx->stop_play);
+}
+
+static int mp_property_seek_preview_active(void *ctx, struct m_property *prop,
+                                           int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    return m_property_bool_ro(action, arg, seek_preview_is_active(mpctx));
+}
+
+static int mp_property_seek_preview_source(void *ctx, struct m_property *prop,
+                                           int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    return m_property_strdup_ro(action, arg, seek_preview_get_source(mpctx));
 }
 
 static int mp_property_cache_speed(void *ctx, struct m_property *prop,
@@ -4881,6 +4896,8 @@ static const struct m_property mp_properties_base[] = {
     {"network-stats", mp_property_network_stats},
     M_PROPERTY_ALIAS("fast-http-stats", "network-stats"),
     {"abr-variant", mp_property_abr_variant},
+    {"seek-preview-active", mp_property_seek_preview_active},
+    {"seek-preview-source", mp_property_seek_preview_source},
     M_PROPERTY_ALIAS("fast-http-abr-variant", "abr-variant"),
     {"abr-variants", mp_property_abr_variants},
     {"cache-buffering-state", mp_property_cache_buffering},
@@ -5763,8 +5780,62 @@ static void cmd_overlay_remove(void *p)
     struct MPContext *mpctx = cmd->mpctx;
     struct command_ctx *cmdctx = mpctx->command_ctx;
     int id = cmd->args[0].v.i;
-    if (id >= 0 && id < cmdctx->num_overlays)
+    if (id >= 0 && id < 64 && id < cmdctx->num_overlays)
         replace_overlay(mpctx, id, &(struct overlay){0});
+}
+
+void mp_set_internal_overlay(struct MPContext *mpctx, int slot_id,
+                             struct mp_image *img, int x, int y,
+                             int dw, int dh)
+{
+    if (!mpctx || !mpctx->command_ctx || slot_id < 64) {
+        talloc_free(img);
+        return;
+    }
+    if (!img) {
+        if (slot_id < mpctx->command_ctx->num_overlays)
+            replace_overlay(mpctx, slot_id, &(struct overlay){0});
+        return;
+    }
+    struct overlay ov = {
+        .source = img,
+        .x = x,
+        .y = y,
+        .dw = dw > 0 ? dw : img->w,
+        .dh = dh > 0 ? dh : img->h,
+    };
+    replace_overlay(mpctx, slot_id, &ov);
+}
+
+static void cmd_seek_preview_show(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    seek_preview_show(cmd->mpctx, cmd->args[0].v.d,
+                      cmd->args[1].v.i, cmd->args[2].v.i,
+                      cmd->args[3].v.i, cmd->args[4].v.i);
+}
+
+static void cmd_seek_preview_hide(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    seek_preview_hide(cmd->mpctx);
+}
+
+static void cmd_seek_preview_storyboard(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    int action = cmd->args[0].v.i;
+    if (action == 0) {
+        seek_preview_storyboard_clear(cmd->mpctx);
+    } else if (action == 1) {
+        seek_preview_storyboard_add(cmd->mpctx,
+                                    cmd->args[1].v.s,
+                                    cmd->args[2].v.d,
+                                    cmd->args[3].v.i,
+                                    cmd->args[4].v.i,
+                                    cmd->args[5].v.i,
+                                    cmd->args[6].v.i);
+    }
 }
 
 static void overlay_uninit(struct MPContext *mpctx)
@@ -8342,6 +8413,24 @@ const struct mp_cmd_def mp_cmds[] = {
     { "notify-property", cmd_notify_property, { {"property", OPT_STRING(v.s)} } },
 
     { "network-update-url", cmd_network_update_url, { {"url", OPT_STRING(v.s)} } },
+
+    { "seek-preview-show", cmd_seek_preview_show, {
+        {"pts", OPT_DOUBLE(v.d)},
+        {"x", OPT_INT(v.i)},
+        {"y", OPT_INT(v.i)},
+        {"w", OPT_INT(v.i), OPTDEF_INT(0)},
+        {"h", OPT_INT(v.i), OPTDEF_INT(0)},
+    }},
+    { "seek-preview-hide", cmd_seek_preview_hide },
+    { "seek-preview-storyboard", cmd_seek_preview_storyboard, {
+        {"action", OPT_CHOICE(v.i, {"clear", 0}, {"add", 1})},
+        {"url", OPT_STRING(v.s), OPTDEF_STR("")},
+        {"duration", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
+        {"rows", OPT_INT(v.i), OPTDEF_INT(0)},
+        {"cols", OPT_INT(v.i), OPTDEF_INT(0)},
+        {"tile_w", OPT_INT(v.i), OPTDEF_INT(0)},
+        {"tile_h", OPT_INT(v.i), OPTDEF_INT(0)},
+    }},
 
     {0}
 };

@@ -328,6 +328,7 @@ local state = {
     last_touchX = -1, last_touchY = -1,     -- last touch position
     mouse_in_window = false,
     hover_sec = -1,
+    thumb_last_x = nil,
     fullscreen = false,
     tick_timer = nil,
     tick_last_time = 0,                     -- when the last tick() was run
@@ -968,6 +969,7 @@ local function get_chapter(possec)
 end
 
 local function disable_thumbnail()
+    state.thumb_last_x = nil
     if state.hover_sec == -1 then
         return
     end
@@ -975,6 +977,7 @@ local function disable_thumbnail()
     state.hover_sec = -1
     mp.set_property_native("user-data/osc/hover-sec", nil)
     mp.set_property_native("user-data/osc/draw-preview", nil)
+    mp.commandv("seek-preview-hide")
 end
 
 local function render_elements(master_ass)
@@ -1228,19 +1231,23 @@ local function render_elements(master_ass)
                     elem_ass:append(tooltiplabel)
 
                     local hover_sec = (state.duration or 0) * (sliderpos / 100)
-                    local changed = math.abs(hover_sec - state.hover_sec) > 0.5
-                    if changed then
+                    local hover_step = math.max(0.15, math.min(0.5, (state.duration or 0) / 200))
+                    local changed = math.abs(hover_sec - state.hover_sec) >= hover_step
+                    if changed or state.hover_sec == -1 then
                        mp.set_property_number("user-data/osc/hover-sec", hover_sec)
                        state.hover_sec = hover_sec
                     end
 
                     -- thumbnail
                     local vop = mp.get_property_native("video-out-params")
-                    local draw_thumbnail = state.osd_dimensions.w > 0 and vop and changed
+                    local moved_x = not state.thumb_last_x or math.abs(tx - state.thumb_last_x) >= 2
+                    local draw_thumbnail = state.osd_dimensions.w > 0 and vop and (changed or moved_x)
                     if draw_thumbnail then
                         local r_w, r_h = get_virt_scale_factor()
-                        local thumb_max = math.min(user_opts.max_thumb_size,
-                            math.min(state.osd_dimensions.w, state.osd_dimensions.h) * 0.25)
+                        local preview_mode = mp.get_property_string("seek-preview", "auto")
+                        local opt_size = mp.get_property_number("seek-preview-size", user_opts.max_thumb_size)
+                        local thumb_max = math.min(opt_size,
+                            math.min(state.osd_dimensions.w, state.osd_dimensions.h) * 0.30)
                         local scale = thumb_max / math.max(vop.dw, vop.dh)
                         local thumb_w = math.floor(vop.dw * scale + 0.5)
                         local thumb_h = math.floor(vop.dh * scale + 0.5)
@@ -1250,13 +1257,15 @@ local function render_elements(master_ass)
                         local thumb_ty = user_opts.layout ~= "topbar" and element.hitbox.y1 - 8 or
                             element.hitbox.y2 + tooltip_font_size + 8
                         local thumb_pad = 4
-                        local thumb_margin_x = 20 / r_w
+                        local thumb_margin_x = math.max(4, 20 / r_w)
                         local thumb_margin_y = (4 + user_opts.tooltipborder) / r_h + thumb_pad
                         local thumb_x = math.min(state.osd_dimensions.w - thumb_w - thumb_margin_x,
                             math.max(thumb_margin_x, thumb_tx / r_w - thumb_w / 2))
                         local thumb_y = thumb_ty / r_h + (user_opts.layout ~= "topbar" and
                             -(thumb_h + tooltip_font_size / r_h + thumb_margin_y) or
                             thumb_margin_y)
+                        thumb_x = math.min(math.max(4, thumb_x), math.max(4, state.osd_dimensions.w - thumb_w - 4))
+                        thumb_y = math.min(math.max(4, thumb_y), math.max(4, state.osd_dimensions.h - thumb_h - 4))
 
                         local thumb_req = {
                             x = math.floor(thumb_x + 0.5), y = math.floor(thumb_y + 0.5),
@@ -1277,6 +1286,12 @@ local function render_elements(master_ass)
                         thumb_req.ass = thumb_ass.text
 
                         mp.set_property_native("user-data/osc/draw-preview", thumb_req)
+                        if preview_mode ~= "no" then
+                            mp.commandv("seek-preview-show", tostring(hover_sec),
+                                tostring(thumb_req.x), tostring(thumb_req.y),
+                                tostring(thumb_req.w), tostring(thumb_req.h))
+                        end
+                        state.thumb_last_x = tx
                     end
                 else
                     disable_thumbnail()

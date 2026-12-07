@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <libavcodec/avcodec.h>
 #include "cache.h"
 #include "config.h"
 #include "options/m_config.h"
@@ -5206,4 +5207,144 @@ bool demux_update_stream_url(struct demuxer *demuxer, const char *new_url)
     }
     mp_mutex_unlock(&in->lock);
     return ok;
+}
+
+bool demux_copy_cached_keyframe(struct demuxer *demuxer,
+                                struct sh_stream *sh,
+                                double target_pts,
+                                struct AVPacket **out_avpkt,
+                                struct AVCodecParameters **out_codecpar,
+                                double *out_kf_pts)
+{
+    if (out_avpkt)
+        *out_avpkt = NULL;
+    if (out_codecpar)
+        *out_codecpar = NULL;
+    if (out_kf_pts)
+        *out_kf_pts = MP_NOPTS_VALUE;
+
+    if (!demuxer || !demuxer->in || !sh || !sh->ds || sh->type != STREAM_VIDEO ||
+        !sh->codec || !out_avpkt || !out_codecpar)
+        return false;
+
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+
+    if (sh->index < 0 || sh->index >= in->num_streams) {
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    double lookup_pts = target_pts - in->ts_offset;
+    struct demux_packet *found = NULL;
+
+    for (int n = in->num_ranges - 1; n >= 0; n--) {
+        struct demux_cached_range *r = in->ranges[n];
+        if (!r || sh->index >= r->num_streams)
+            continue;
+        struct demux_queue *queue = r->streams[sh->index];
+        if (!queue || !queue->head)
+            continue;
+
+        double r_start = r->seek_start;
+        double r_end = r->seek_end;
+        if (r_start == MP_NOPTS_VALUE && queue->head->pts != MP_NOPTS_VALUE)
+            r_start = queue->head->pts;
+        if (r_end == MP_NOPTS_VALUE && queue->tail && queue->tail->pts != MP_NOPTS_VALUE)
+            r_end = queue->tail->pts;
+
+        if (r_start != MP_NOPTS_VALUE && lookup_pts < r_start - 2.0)
+            continue;
+        if (r_end != MP_NOPTS_VALUE && lookup_pts > r_end + 2.0)
+            continue;
+
+        struct demux_packet *dp = find_seek_target(queue, lookup_pts, 0);
+        if (!dp || dp->is_wrapped_avframe)
+            continue;
+
+        double dp_ts = dp->pts != MP_NOPTS_VALUE ? dp->pts : lookup_pts;
+        if (fabs(dp_ts - lookup_pts) > 20.0)
+            continue;
+
+        found = dp;
+        break;
+    }
+
+    if (!found) {
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    struct demux_packet *cached_copy = NULL;
+    struct demux_packet *src_dp = found;
+    if (found->is_cached) {
+        mp_assert(in->cache);
+        cached_copy = demux_cache_read(in->cache, found->cached_data.pos);
+        if (!cached_copy || cached_copy->is_wrapped_avframe) {
+            talloc_free(cached_copy);
+            mp_mutex_unlock(&in->lock);
+            return false;
+        }
+        src_dp = cached_copy;
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) {
+        talloc_free(cached_copy);
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    int pkt_err = -1;
+    if (src_dp->avpacket) {
+        pkt_err = av_packet_ref(pkt, src_dp->avpacket);
+    } else if (src_dp->buffer && src_dp->len > 0) {
+        pkt_err = av_new_packet(pkt, (int)src_dp->len);
+        if (pkt_err >= 0)
+            memcpy(pkt->data, src_dp->buffer, src_dp->len);
+    }
+
+    double kf_ts = found->pts != MP_NOPTS_VALUE ? (found->pts + in->ts_offset) : target_pts;
+    talloc_free(cached_copy);
+
+    if (pkt_err < 0) {
+        av_packet_free(&pkt);
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    pkt->flags |= AV_PKT_FLAG_KEY;
+
+    AVCodecParameters *par = NULL;
+    if (sh->codec->lav_codecpar) {
+        par = avcodec_parameters_alloc();
+        if (par && avcodec_parameters_copy(par, sh->codec->lav_codecpar) < 0) {
+            avcodec_parameters_free(&par);
+        }
+    } else {
+        par = mp_codec_params_to_av(sh->codec);
+    }
+
+    if (par) {
+        if (par->width <= 0 && sh->codec->disp_w > 0)
+            par->width = sh->codec->disp_w;
+        if (par->height <= 0 && sh->codec->disp_h > 0)
+            par->height = sh->codec->disp_h;
+    }
+
+    mp_mutex_unlock(&in->lock);
+
+    if (!par || par->codec_id == AV_CODEC_ID_NONE) {
+        av_packet_free(&pkt);
+        avcodec_parameters_free(&par);
+        return false;
+    }
+
+    *out_avpkt = pkt;
+    *out_codecpar = par;
+    if (out_kf_pts)
+        *out_kf_pts = kf_ts;
+    return true;
 }

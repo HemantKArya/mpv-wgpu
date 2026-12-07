@@ -60,6 +60,7 @@
 
 #include "core.h"
 #include "command.h"
+#include "seek_preview.h"
 
 // Called from the demuxer thread if a new packet is available, or other changes.
 static void wakeup_demux(void *pctx)
@@ -235,6 +236,7 @@ static void uninit_demuxer(struct MPContext *mpctx)
     talloc_free(demuxers);
 
     disc_nav_reset(mpctx);
+    seek_preview_reset(mpctx);
 }
 
 #define APPEND(s, ...) mp_snprintf_cat(s, sizeof(s), __VA_ARGS__)

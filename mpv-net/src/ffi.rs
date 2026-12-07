@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::abr::{AbrMode, AbrStream};
 use crate::cache::DiskCacheMode;
-use crate::client::{NetClientConfig, UrlRefresher};
+use crate::client::{build_http_client, shared_runtime, NetClientConfig, UrlRefresher};
 use crate::crypto::{Aes128CbcState, AesCtrState};
 use crate::http_stream::{FastHttpStream, StreamStats};
 
@@ -703,6 +703,128 @@ pub unsafe extern "C" fn mpv_net_aes_cbc_destroy(ctx: *mut MpvNetAesCbc) {
     if !ctx.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(Box::from_raw(ctx));
+        }));
+    }
+}
+
+async fn wait_cancel_flag(flag_addr: usize) {
+    if flag_addr == 0 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let ptr = flag_addr as *const u8;
+    loop {
+        if unsafe { std::ptr::read_volatile(ptr) } != 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_net_fetch_bytes(
+    opts: *const MpvNetOpenOpts,
+    range_start: i64,
+    range_end: i64,
+    max_bytes: usize,
+    cancel_flag: *const u8,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    if opts.is_null() || out_data.is_null() || out_len.is_null() {
+        set_err("Null pointer passed to mpv_net_fetch_bytes");
+        return false;
+    }
+    *out_data = std::ptr::null_mut();
+    *out_len = 0;
+
+    if !cancel_flag.is_null() && std::ptr::read_volatile(cancel_flag) != 0 {
+        set_err("Cancelled before fetch");
+        return false;
+    }
+
+    let flag_addr = cancel_flag as usize;
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let (url, mut cfg) = opts_to_cfg(&*opts)?;
+        if cfg.timeout_secs <= 0.0 || cfg.timeout_secs > 8.0 {
+            cfg.timeout_secs = 8.0;
+        } else if cfg.timeout_secs < 1.0 {
+            cfg.timeout_secs = 1.0;
+        }
+        if cfg.stall_timeout_secs <= 0.0 || cfg.stall_timeout_secs > 8.0 {
+            cfg.stall_timeout_secs = 5.0;
+        }
+        let cap_bytes = if max_bytes == 0 { 4 * 1024 * 1024 } else { max_bytes };
+        let client = build_http_client(&cfg)?;
+        let timeout_dur = std::time::Duration::from_secs_f64(cfg.timeout_secs);
+
+        shared_runtime().block_on(async move {
+            tokio::time::timeout(timeout_dur, async move {
+                let mut req = client.get(&url);
+                if range_start >= 0 && range_end >= range_start {
+                    req = req
+                        .header(
+                            reqwest::header::RANGE,
+                            format!("bytes={range_start}-{range_end}"),
+                        )
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+                }
+                let mut resp = tokio::select! {
+                    r = req.send() => r.map_err(|e| format!("fetch send error: {e}"))?,
+                    _ = wait_cancel_flag(flag_addr) => return Err("Fetch cancelled".to_string()),
+                };
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP error {}", resp.status().as_u16()));
+                }
+                let mut data = Vec::new();
+                loop {
+                    let chunk = tokio::select! {
+                        c = resp.chunk() => c.map_err(|e| format!("fetch body error: {e}"))?,
+                        _ = wait_cancel_flag(flag_addr) => return Err("Fetch cancelled".to_string()),
+                    };
+                    let Some(bytes) = chunk else {
+                        break;
+                    };
+                    if data.len().saturating_add(bytes.len()) > cap_bytes {
+                        return Err(format!("Fetch exceeded max_bytes ({cap_bytes})"));
+                    }
+                    data.extend_from_slice(&bytes);
+                }
+                Ok::<Vec<u8>, String>(data)
+            })
+            .await
+            .map_err(|_| "Fetch timed out".to_string())?
+        })
+    }));
+
+    match res {
+        Ok(Ok(data)) => {
+            if data.is_empty() {
+                return true;
+            }
+            let boxed = data.into_boxed_slice();
+            let len = boxed.len();
+            let ptr = Box::into_raw(boxed) as *mut u8;
+            *out_data = ptr;
+            *out_len = len;
+            true
+        }
+        Ok(Err(e)) => {
+            set_err(&e);
+            false
+        }
+        Err(_) => {
+            set_err("Panic in mpv_net_fetch_bytes");
+            false
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_net_free_bytes(data: *mut u8, len: usize) {
+    if !data.is_null() && len > 0 {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, len)));
         }));
     }
 }

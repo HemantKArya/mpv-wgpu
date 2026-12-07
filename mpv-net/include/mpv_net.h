@@ -94,6 +94,20 @@ void mpv_net_stream_cancel(const MpvNetStream *s);
 void mpv_net_stream_stats(const MpvNetStream *s, MpvNetStats *out);
 void mpv_net_stream_close(MpvNetStream *s);
 
+/* Lightweight pooled HTTP(S) fetch for storyboard images or sparse reads.
+ * If range_start >= 0 and range_end >= range_start, sends Range: bytes=start-end
+ * with Accept-Encoding: identity. Polls *cancel_flag != 0 between chunks.
+ * Returns true on 2xx and writes heap-allocated buffer to *out_data and *out_len;
+ * caller must free via mpv_net_free_bytes(*out_data, *out_len). */
+bool mpv_net_fetch_bytes(const MpvNetOpenOpts *opts,
+                         int64_t range_start,
+                         int64_t range_end,
+                         size_t max_bytes,
+                         const volatile uint8_t *cancel_flag,
+                         uint8_t **out_data,
+                         size_t *out_len);
+void mpv_net_free_bytes(uint8_t *data, size_t len);
+
 /* Native HLS/DASH Adaptive Bitrate stream */
 MpvNetAbrStream *mpv_net_abr_open(const MpvNetOpenOpts *opts, MpvNetAbrMode mode, uint64_t cap);
 int64_t mpv_net_abr_read(MpvNetAbrStream *s, uint8_t *buf, size_t len);

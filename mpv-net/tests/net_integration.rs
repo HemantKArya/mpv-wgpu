@@ -2697,3 +2697,267 @@ fn test_shaka_hlsjs_dual_ewma_hysteresis_and_abandon() {
         "Expected clean zero-corruption segment boundary switch from high to low"
     );
 }
+
+#[test]
+fn test_fetch_bytes_range_proxy_and_cancel() {
+    use mpv_net::ffi::{mpv_net_fetch_bytes, mpv_net_free_bytes, MpvNetOpenOpts};
+    use std::ffi::CString;
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    let payload = Arc::new(make_deterministic_payload(64 * 1024));
+    let seen_range = Arc::new(Mutex::new(String::new()));
+    let proxy_hits = Arc::new(AtomicU32::new(0));
+
+    let origin_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_std.set_nonblocking(true).unwrap();
+    let origin_addr = origin_std.local_addr().unwrap();
+
+    let origin_data = Arc::clone(&payload);
+    let seen_range_bg = Arc::clone(&seen_range);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(origin_std).unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let d = Arc::clone(&origin_data);
+            let sr = Arc::clone(&seen_range_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/slow" {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&d[..1024]).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return;
+                }
+                let mut start = 0usize;
+                let mut end = d.len() - 1;
+                let mut is_range = false;
+                for line in req.lines() {
+                    if let Some(rest) = line
+                        .strip_prefix("Range: bytes=")
+                        .or_else(|| line.strip_prefix("range: bytes="))
+                    {
+                        is_range = true;
+                        *sr.lock().unwrap() = rest.trim().to_string();
+                        let (a, b) = rest.split_once('-').unwrap_or(("0", ""));
+                        start = a.parse().unwrap_or(0);
+                        end = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                    }
+                }
+                if is_range {
+                    let slice = &d[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&d).await;
+                }
+            });
+        }
+    });
+
+    // Local HTTP forward proxy
+    let proxy_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy_std.set_nonblocking(true).unwrap();
+    let proxy_addr = proxy_std.local_addr().unwrap();
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    shared_runtime().spawn(async move {
+        let listener = TcpListener::from_std(proxy_std).unwrap();
+        loop {
+            let Ok((mut client_sock, _)) = listener.accept().await else {
+                break;
+            };
+            let p_hits = Arc::clone(&proxy_hits_bg);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let Ok(n) = client_sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                p_hits.fetch_add(1, Ordering::Relaxed);
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let mut lines = req_str.lines();
+                let first_line = lines.next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                let parsed = url::Url::parse(target).unwrap();
+                let host = parsed.host_str().unwrap_or("127.0.0.1");
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let path = parsed.path();
+                let Ok(mut upstream) = tokio::net::TcpStream::connect((host, port)).await else {
+                    return;
+                };
+                let mut fwd = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let l = line.to_ascii_lowercase();
+                    if l.starts_with("connection:") || l.starts_with("proxy-connection:") {
+                        continue;
+                    }
+                    fwd.push_str(line);
+                    fwd.push_str("\r\n");
+                }
+                fwd.push_str("\r\n");
+                let _ = upstream.write_all(fwd.as_bytes()).await;
+                let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+            });
+        }
+    });
+
+    fn base_opts(url: &CString, proxy: &CString, no_proxy: &CString) -> MpvNetOpenOpts {
+        MpvNetOpenOpts {
+            url: url.as_ptr(),
+            user_agent: std::ptr::null(),
+            referer: std::ptr::null(),
+            custom_headers: std::ptr::null(),
+            http_proxy: proxy.as_ptr(),
+            timeout_secs: 4.0,
+            tls_verify: true,
+            concurrency: 1,
+            chunk_size: 65536,
+            max_cache_bytes: 0,
+            prefetch_tail: false,
+            stall_timeout_secs: 4.0,
+            disk_cache_mode: 1,
+            disk_cache_dir: std::ptr::null(),
+            max_disk_cache_bytes: 0,
+            cookie_header: std::ptr::null(),
+            enable_http3: false,
+            url_refresh_cb: None,
+            url_refresh_ctx: std::ptr::null_mut(),
+            no_proxy: no_proxy.as_ptr(),
+            proxy_http1_only: true,
+        }
+    }
+
+    let url_sb = CString::new(format!("http://{origin_addr}/sb.jpg")).unwrap();
+    let url_slow = CString::new(format!("http://{origin_addr}/slow")).unwrap();
+    let proxy_c = CString::new(format!("http://{proxy_addr}")).unwrap();
+    let no_proxy_empty = CString::new("").unwrap();
+
+    // 1. Full fetch through local HTTP proxy
+    unsafe {
+        let opts = base_opts(&url_sb, &proxy_c, &no_proxy_empty);
+        let cancel: u8 = 0;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        assert!(mpv_net_fetch_bytes(
+            &opts,
+            -1,
+            -1,
+            1024 * 1024,
+            &cancel as *const u8,
+            &mut ptr,
+            &mut len,
+        ));
+        assert_eq!(len, payload.len());
+        assert_eq!(std::slice::from_raw_parts(ptr, len), &payload[..]);
+        mpv_net_free_bytes(ptr, len);
+        assert!(proxy_hits.load(Ordering::Relaxed) >= 1);
+    }
+
+    // 2. Range fetch
+    unsafe {
+        let opts = base_opts(&url_sb, &proxy_c, &no_proxy_empty);
+        let cancel: u8 = 0;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        assert!(mpv_net_fetch_bytes(
+            &opts,
+            1024,
+            2047,
+            4096,
+            &cancel as *const u8,
+            &mut ptr,
+            &mut len,
+        ));
+        assert_eq!(len, 1024);
+        assert_eq!(std::slice::from_raw_parts(ptr, len), &payload[1024..2048]);
+        mpv_net_free_bytes(ptr, len);
+        assert_eq!(seen_range.lock().unwrap().as_str(), "1024-2047");
+    }
+
+    // 3. max_bytes cap enforcement
+    unsafe {
+        let opts = base_opts(&url_sb, &proxy_c, &no_proxy_empty);
+        let cancel: u8 = 0;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        assert!(!mpv_net_fetch_bytes(
+            &opts,
+            -1,
+            -1,
+            4096,
+            &cancel as *const u8,
+            &mut ptr,
+            &mut len,
+        ));
+        assert!(ptr.is_null());
+        assert_eq!(len, 0);
+    }
+
+    // 4. Cancel flag abort during slow streaming response
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel_flag);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_bg.store(true, Ordering::SeqCst);
+    });
+    let t0 = Instant::now();
+    unsafe {
+        let empty_proxy = CString::new("none").unwrap();
+        let opts = base_opts(&url_slow, &empty_proxy, &no_proxy_empty);
+        let cancel_ptr = &*cancel_flag as *const AtomicBool as *const u8;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        assert!(!mpv_net_fetch_bytes(
+            &opts,
+            -1,
+            -1,
+            1024 * 1024,
+            cancel_ptr,
+            &mut ptr,
+            &mut len,
+        ));
+        assert!(ptr.is_null());
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "Expected cancel_flag to abort slow fetch well before timeout"
+    );
+}

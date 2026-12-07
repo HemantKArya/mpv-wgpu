@@ -26,6 +26,7 @@
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
+#include "seek_preview.h"
 
 #include "audio/out/ao.h"
 #include "common/common.h"
@@ -1437,6 +1438,8 @@ void run_playloop(struct MPContext *mpctx)
 
     if (mpctx->stop_play)
         return;
+
+    seek_preview_poll(mpctx);
 
     handle_osd_redraw(mpctx);
 

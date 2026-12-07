@@ -63,6 +63,7 @@
 #include "audio/out/ao.h"
 #include "misc/thread_tools.h"
 #include "sub/osd.h"
+#include "seek_preview.h"
 #include "video/out/vo.h"
 
 #include "core.h"
@@ -186,6 +187,8 @@ void mp_destroy(struct MPContext *mpctx)
     // If it's still set here, it's an error.
     encode_lavc_free(mpctx->encode_lavc_ctx);
     mpctx->encode_lavc_ctx = NULL;
+
+    seek_preview_destroy(mpctx);
 
     command_uninit(mpctx);
     disc_nav_destroy(mpctx);

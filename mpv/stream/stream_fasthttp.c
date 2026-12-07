@@ -267,10 +267,10 @@ static char *format_cookie_header_for_url(void *ta_parent, const char *raw,
     return joined[0] ? joined : NULL;
 }
 
-static char *extract_cookie_header(void *ta_parent, struct mpv_global *global,
-                                   struct mp_log *log,
-                                   struct mp_network_opts *net_opts,
-                                   const char *url)
+char *mp_fasthttp_extract_cookie_header(void *ta_parent, struct mpv_global *global,
+                                        struct mp_log *log,
+                                        struct mp_network_opts *net_opts,
+                                        const char *url)
 {
     if (!net_opts || !net_opts->cookies_enabled)
         return NULL;
@@ -491,7 +491,7 @@ static int open_f(struct stream *s)
                                                   net_opts->http_header_fields[n]);
         }
     }
-    char *cookie_hdr = extract_cookie_header(tmp, s->global, s->log, net_opts, s->url);
+    char *cookie_hdr = mp_fasthttp_extract_cookie_header(tmp, s->global, s->log, net_opts, s->url);
 
     MpvNetOpenOpts open_opts = {
         .url = s->url,
@@ -763,7 +763,7 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
                                                   net_opts->http_header_fields[n]);
         }
     }
-    char *cookie_hdr = extract_cookie_header(tmp, demuxer->global, demuxer->log, net_opts, url);
+    char *cookie_hdr = mp_fasthttp_extract_cookie_header(tmp, demuxer->global, demuxer->log, net_opts, url);
 
     if (options && *options) {
         AVDictionaryEntry *e;

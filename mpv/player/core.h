@@ -493,6 +493,7 @@ typedef struct MPContext {
     int open_res_error;
 
     struct mp_als *als_state; // lazily initialized on first use
+    struct seek_preview_ctx *seek_preview;
 } MPContext;
 
 // Contains information about an asynchronous work item, how it can be aborted,
@@ -584,6 +585,12 @@ struct track *select_default_track(struct MPContext *mpctx, int order,
 void prefetch_next(struct MPContext *mpctx);
 void update_lavfi_complex(struct MPContext *mpctx);
 void update_vo_chain_el_pair(struct MPContext *mpctx);
+
+// command.c
+#define MP_INTERNAL_OVERLAY_SEEK_PREVIEW 64
+void mp_set_internal_overlay(struct MPContext *mpctx, int slot_id,
+                             struct mp_image *img, int x, int y,
+                             int dw, int dh);
 
 // main.c
 int mp_initialize(struct MPContext *mpctx, char **argv);
@@ -688,6 +695,7 @@ bool update_subtitles(struct MPContext *mpctx, double video_pts);
 
 // discnav.c
 struct stream;
+struct seek_preview_ctx;
 struct stream_nav_state;
 void disc_nav_update(struct MPContext *mpctx);
 void disc_nav_reset(struct MPContext *mpctx);

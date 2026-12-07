@@ -134,6 +134,8 @@ enum demux_event {
 
 struct demuxer;
 struct timeline;
+struct AVPacket;
+struct AVCodecParameters;
 
 /**
  * Demuxer description structure
@@ -391,6 +393,12 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
 bool demux_is_network_cached(demuxer_t *demuxer);
 bool demux_set_abr_variant(struct demuxer *demuxer, int variant);
 bool demux_update_stream_url(struct demuxer *demuxer, const char *new_url);
+bool demux_copy_cached_keyframe(struct demuxer *demuxer,
+                                struct sh_stream *sh,
+                                double target_pts,
+                                struct AVPacket **out_avpkt,
+                                struct AVCodecParameters **out_codecpar,
+                                double *out_kf_pts);
 
 void demux_report_unbuffered_read_bytes(struct demuxer *demuxer, int64_t new);
 int64_t demux_get_bytes_read_hack(struct demuxer *demuxer);
