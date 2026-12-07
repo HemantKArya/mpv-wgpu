@@ -41,7 +41,7 @@ jobs:
         with:
           msystem: ${{ matrix.msys }}
           update: true
-          install: zip
+          install: zip pacman-contrib
           pacboy: >-
             ca-certificates:p
             cc:p
