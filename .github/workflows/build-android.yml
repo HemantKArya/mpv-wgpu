@@ -289,8 +289,9 @@ jobs:
             -Dc_args="-I$PREFIX/include" \
             -Dc_link_args="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,-u,av_jni_set_java_vm"
           meson compile -C mpv/build
-          "$TC/llvm-strip" --strip-unneeded mpv/build/libmpv.so* || true
-          "$TC/llvm-nm" -D --defined-only mpv/build/libmpv.so | grep -q ' T av_jni_set_java_vm$'
+          find mpv/build -maxdepth 1 -type f -name 'libmpv.so*' -exec "$TC/llvm-strip" --strip-unneeded {} +
+          DYN_SYMS="$("$TC/llvm-nm" -D --defined-only mpv/build/libmpv.so)"
+          grep -q ' T av_jni_set_java_vm$' <<< "$DYN_SYMS"
 
       - name: Package & verify Android SDK archive
         run: |

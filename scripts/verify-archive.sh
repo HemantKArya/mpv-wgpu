@@ -176,7 +176,8 @@ if [ "$PLATFORM_TYPE" = "linux" ] || [ "$PLATFORM_TYPE" = "android" ]; then
       fi
 
       if [ "$PLATFORM_TYPE" = "android" ]; then
-        if nm -D --defined-only "$TARGET_SO" 2>/dev/null | grep -q ' T av_jni_set_java_vm$'; then
+        ALL_DYN_SYMS=$(nm -D --defined-only "$TARGET_SO" 2>/dev/null || true)
+        if grep -q ' T av_jni_set_java_vm$' <<< "$ALL_DYN_SYMS"; then
           echo "  ✓ av_jni_set_java_vm exported"
         else
           echo "  ✗ Missing Android JNI symbol: av_jni_set_java_vm"

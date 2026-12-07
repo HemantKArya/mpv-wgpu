@@ -68,7 +68,7 @@ jobs:
 
       - name: Strip & package SDK + CLI archives
         run: |
-          strip --strip-unneeded mpv/build/libmpv.so* mpv/build/mpv || true
+          find mpv/build -maxdepth 1 -type f \( -name 'libmpv.so*' -o -name 'mpv' \) -exec strip --strip-unneeded {} + || true
           VER="${{ inputs.version || 'dev' }}"
           bash scripts/package-libmpv.sh \
             --platform linux \
