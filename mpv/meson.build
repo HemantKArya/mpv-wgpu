@@ -48,6 +48,7 @@ mpv_wgpu_hdr = custom_target('mpv-wgpu-build',
 cc_wgpu = meson.get_compiler('c')
 wgpu_sys_libs = []
 wgpu_sys_deps = []
+wgpu_undef_args = []
 if host_machine.system() == 'windows'
     foreach wlib : ['d3d12', 'dxgi', 'd3dcompiler', 'opengl32', 'ws2_32', 'userenv',
                     'bcrypt', 'ntdll', 'advapi32', 'crypt32', 'secur32', 'ncrypt',
@@ -59,7 +60,7 @@ if host_machine.system() == 'windows'
         endif
     endforeach
     if cc_wgpu.get_id() != 'msvc'
-        wgpu_sys_libs += [
+        wgpu_undef_args += [
             '-Wl,-u,mpv_net_version',
             '-Wl,-u,mpv_wgpu_version',
             '-Wl,-u,mpv_wgpu_create',
@@ -95,7 +96,7 @@ wgpu_dep = declare_dependency(
     sources: mpv_wgpu_hdr,
     include_directories: include_directories('video/compat'),
     dependencies: wgpu_sys_deps,
-    link_args: [wgpu_staticlib_path] + wgpu_sys_libs + wgpu_gc_args,
+    link_args: wgpu_undef_args + [wgpu_staticlib_path] + wgpu_sys_libs + wgpu_gc_args,
 )
 
 # the dependency order of libass -> ffmpeg is necessary due to

@@ -19,6 +19,7 @@
 #include "video/fmt-conversion.h"
 #include "video/hwdec.h"
 #include "video/mp_image.h"
+#include "video/mp_image_pool.h"
 #include "video/out/libmpv.h"
 #include "mpv_wgpu.h"
 #include "wgpu_opts.h"
@@ -499,7 +500,6 @@ static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
         rparams.dst_rect = (MpvWgpuRect){0, 0, sw, sh};
     }
 
-    size_t row_bytes = (size_t)sw * 4;
     size_t stride = (size_t)abs(img->stride[0]);
     if (mpv_wgpu_screenshot_strided(p->wgpu, &rparams, (uint32_t)sw, (uint32_t)sh,
                                     img->planes[0], stride, stride * (size_t)sh)) {
@@ -509,7 +509,6 @@ static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
     }
 
     push_osd_ex(p, p->osd_rc, p->last_pts, 0);
-    (void)row_bytes;
 }
 
 static void perfdata(struct render_backend *ctx, struct voctrl_performance_data *out)

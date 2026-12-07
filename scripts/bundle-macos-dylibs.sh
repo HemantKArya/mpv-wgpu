@@ -74,7 +74,7 @@ fi
 check_no_homebrew() {
   local target="$1"
   local leaked
-  leaked="$(otool -L "$target" | tail -n +2 | grep -E '/opt/homebrew/|/usr/local/(Cellar|opt)/' || true)"
+  leaked="$(otool -L "$target" | tail -n +2 | grep -E '/opt/homebrew/|/usr/local/' || true)"
   if [ -n "$leaked" ]; then
     echo "Error: leaked non-relocatable dylib reference in $target:" >&2
     echo "$leaked" >&2

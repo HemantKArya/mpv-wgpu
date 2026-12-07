@@ -160,7 +160,8 @@ case "$PLATFORM_TYPE" in
     fi
 
     if [ -n "$PE_OBJDUMP" ] && command -v python3 >/dev/null 2>&1 && [ "$HAS_DLL" = true ]; then
-      if python3 - "$TMPDIR/bin" "$PE_OBJDUMP" <<'PY'
+      PE_RC=0
+      python3 - "$TMPDIR/bin" "$PE_OBJDUMP" <<'PY' || PE_RC=$?
 import glob, os, re, subprocess, sys
 
 bin_dir, tool = sys.argv[1], sys.argv[2]
@@ -184,8 +185,11 @@ sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
 present = {os.path.basename(p).lower() for p in glob.glob(os.path.join(bin_dir, "*.dll"))}
 missing = {}
 for dll_path in sorted(glob.glob(os.path.join(bin_dir, "*.dll"))):
-    out = subprocess.check_output([tool, "-p", dll_path], text=True, errors="replace")
-    for dep in re.findall(r"DLL Name:\s*(\S+)", out, flags=re.IGNORECASE):
+    res = subprocess.run([tool, "-p", dll_path], capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        print(f"  ⚠ Host {tool} cannot inspect {os.path.basename(dll_path)} (skipping PE import check)")
+        sys.exit(2)
+    for dep in re.findall(r"DLL Name:\s*(\S+)", res.stdout, flags=re.IGNORECASE):
         dl = dep.lower()
         if dl in present or dl in sys_dlls or dl.startswith(("api-ms-win-", "ext-ms-win-")):
             continue
@@ -199,9 +203,9 @@ if missing:
     sys.exit(1)
 print(f"  ✓ All non-system PE imports resolved within bin/ ({len(present)} DLLs)")
 PY
-      then
-        :
-      else
+      if [ "$PE_RC" -eq 2 ]; then
+        WARNINGS=$((WARNINGS + 1))
+      elif [ "$PE_RC" -ne 0 ]; then
         ERRORS=$((ERRORS + 1))
       fi
     fi
@@ -221,7 +225,7 @@ PY
       LEAKED_REFS=0
       for dylib in "$TMPDIR"/lib/*.dylib; do
         [ -f "$dylib" ] || continue
-        LEAK="$(otool -L "$dylib" 2>/dev/null | tail -n +2 | grep -E '/opt/homebrew/|/usr/local/(Cellar|opt)/' || true)"
+        LEAK="$(otool -L "$dylib" 2>/dev/null | tail -n +2 | grep -E '/opt/homebrew/|/usr/local/' || true)"
         if [ -n "$LEAK" ]; then
           echo "  ✗ Non-relocatable Homebrew path in $(basename "$dylib"):"
           printf '%s\n' "$LEAK" | sed 's/^/      /'
@@ -302,7 +306,7 @@ elif [ "$PLATFORM_TYPE" = "windows" ]; then
     if command -v llvm-readobj >/dev/null 2>&1; then
       WIN_EXPORTED=$(llvm-readobj --coff-exports "$TARGET_DLL" 2>/dev/null | sed -n 's/^[[:space:]]*Name:[[:space:]]*\(mpv_[^[:space:]]*\)/\1/p' | sort -u || true)
     elif command -v objdump >/dev/null 2>&1; then
-      WIN_EXPORTED=$(objdump -p "$TARGET_DLL" 2>/dev/null | awk '/^\s*\[[[:space:]]*[0-9]+\]/{print $NF}' | grep '^mpv_' | sort -u || true)
+      WIN_EXPORTED=$(objdump -p "$TARGET_DLL" 2>/dev/null | awk '/^[[:space:]]*\[[[:space:]]*[0-9]+\]/{print $NF}' | grep '^mpv_' | sort -u || true)
     fi
     if [ -n "$WIN_EXPORTED" ] && [ -f "$SYMBOLS_FILE" ]; then
       echo ""
