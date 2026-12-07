@@ -168,8 +168,8 @@ jobs:
             -Dlua=luajit \
             -Djavascript=enabled \
             -Dmanpage-build=disabled \
-            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-Wl,--gc-sections"
+            -Dc_args="-O3" \
+            -Dc_link_args="-Wl,-dead_strip"
           meson compile -C mpv/build
 
       - name: Run meson tests
