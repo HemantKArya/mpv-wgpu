@@ -161,8 +161,11 @@ case "$PLATFORM_TYPE" in
 
     if [ -n "$PE_OBJDUMP" ] && command -v python3 >/dev/null 2>&1 && [ "$HAS_DLL" = true ]; then
       PE_RC=0
-      python3 - "$TMPDIR/bin" "$PE_OBJDUMP" <<'PY' || PE_RC=$?
+      PYTHONIOENCODING=utf-8 python3 - "$TMPDIR/bin" "$PE_OBJDUMP" <<'PY' || PE_RC=$?
 import glob, os, re, subprocess, sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 bin_dir, tool = sys.argv[1], sys.argv[2]
 sys_dlls = {
@@ -187,7 +190,7 @@ missing = {}
 for dll_path in sorted(glob.glob(os.path.join(bin_dir, "*.dll"))):
     res = subprocess.run([tool, "-p", dll_path], capture_output=True, text=True, errors="replace")
     if res.returncode != 0:
-        print(f"  ⚠ Host {tool} cannot inspect {os.path.basename(dll_path)} (skipping PE import check)")
+        print(f"  [WARN] Host {tool} cannot inspect {os.path.basename(dll_path)} (skipping PE import check)")
         sys.exit(2)
     for dep in re.findall(r"DLL Name:\s*(\S+)", res.stdout, flags=re.IGNORECASE):
         dl = dep.lower()
@@ -200,11 +203,11 @@ for dll_path in sorted(glob.glob(os.path.join(bin_dir, "*.dll"))):
             continue
         missing.setdefault(dep, set()).add(os.path.basename(dll_path))
 if missing:
-    print("  ✗ Missing runtime DLL dependency(ies) in bin/:")
+    print("  [FAIL] Missing runtime DLL dependency(ies) in bin/:")
     for dep, parents in sorted(missing.items()):
         print(f"      - {dep} (needed by: {', '.join(sorted(parents))})")
     sys.exit(1)
-print(f"  ✓ All non-system PE imports resolved within bin/ ({len(present)} DLLs)")
+print(f"  [OK] All non-system PE imports resolved within bin/ ({len(present)} DLLs)")
 PY
       if [ "$PE_RC" -eq 2 ]; then
         WARNINGS=$((WARNINGS + 1))

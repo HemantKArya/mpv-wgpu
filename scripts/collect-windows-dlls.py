@@ -212,7 +212,7 @@ def main() -> int:
 
     if not copied:
         print(
-            f"Error: zero MSYS2 runtime DLLs collected from '{mingw_bin}' — "
+            f"Error: zero MSYS2 runtime DLLs collected from '{mingw_bin}' -- "
             "refusing to produce an empty runtime bundle.",
             file=sys.stderr,
         )
