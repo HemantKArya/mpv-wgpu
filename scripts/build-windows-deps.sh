@@ -151,8 +151,7 @@ ninja -C "dav1d-${DAV1D_VERSION}/build" -j"$NPROC" install
 echo "==> [8/13] lcms2 $LCMS2_VERSION"
 fetch_tar "https://github.com/mm2/Little-CMS/releases/download/lcms${LCMS2_VERSION}/lcms2-${LCMS2_VERSION}.tar.gz" "lcms2-${LCMS2_VERSION}.tar.gz"
 meson setup "lcms2-${LCMS2_VERSION}/build" "lcms2-${LCMS2_VERSION}" \
-  --prefix="$PREFIX" --libdir=lib --default-library=static --buildtype=release \
-  -Dtests=disabled -Dutils=false
+  --prefix="$PREFIX" --libdir=lib --default-library=static --buildtype=release
 ninja -C "lcms2-${LCMS2_VERSION}/build" -j"$NPROC" install
 
 echo "==> [9/13] libjpeg-turbo $LIBJPEG_TURBO_VERSION"
@@ -174,9 +173,20 @@ cmake -S "uchardet-${UCHARDET_VERSION}" -B "uchardet-${UCHARDET_VERSION}/build" 
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_INSTALL_LIBDIR=lib \
   -DBUILD_SHARED_LIBS=OFF \
+  -DBUILD_STATIC=ON \
   -DBUILD_BINARY=OFF
 cmake --build "uchardet-${UCHARDET_VERSION}/build" -j"$NPROC"
 cmake --install "uchardet-${UCHARDET_VERSION}/build"
+if [ -f "$PREFIX/lib/pkgconfig/uchardet.pc" ]; then
+  sed -i 's/-lstdc++/-lc++/g' "$PREFIX/lib/pkgconfig/uchardet.pc"
+  if ! grep -q -- '-lc++' "$PREFIX/lib/pkgconfig/uchardet.pc"; then
+    if grep -q '^Libs\.private:' "$PREFIX/lib/pkgconfig/uchardet.pc"; then
+      sed -i 's/^Libs\.private:.*/& -lc++/' "$PREFIX/lib/pkgconfig/uchardet.pc"
+    else
+      printf '\nLibs.private: -lc++\n' >> "$PREFIX/lib/pkgconfig/uchardet.pc"
+    fi
+  fi
+fi
 
 echo "==> [11/13] lua $LUA_VERSION"
 fetch_tar "https://www.lua.org/ftp/lua-${LUA_VERSION}.tar.gz" "lua-${LUA_VERSION}.tar.gz"
