@@ -52,6 +52,15 @@ FILE *test_open_out(const char *outdir, const char *name)
     return f;
 }
 
+static void strip_trailing_cr(char *s)
+{
+    size_t len = strlen(s);
+    if (len >= 2 && s[len - 2] == '\r' && s[len - 1] == '\n') {
+        s[len - 2] = '\n';
+        s[len - 1] = '\0';
+    }
+}
+
 void assert_text_files_equal_impl(const char *file, int line,
                                   const char *refdir, const char *outdir,
                                   const char *ref, const char *new,
@@ -84,6 +93,9 @@ void assert_text_files_equal_impl(const char *file, int line,
             printf("Extra line %d in reference file: %s", line_num, ref_line);
             goto done;
         }
+
+        strip_trailing_cr(ref_line);
+        strip_trailing_cr(new_line);
 
         if (strcmp(ref_line, new_line)) {
             printf("Difference found at line %d:\n", line_num);

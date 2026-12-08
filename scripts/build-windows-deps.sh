@@ -33,7 +33,7 @@ mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include"
 PREFIX_POSIX="$(cd "$PREFIX" && pwd)"
 PREFIX_WIN="$(cygpath -m "$PREFIX_POSIX")"
 
-if [ -f "$PREFIX_POSIX/.deps-built-v2" ]; then
+if [ -f "$PREFIX_POSIX/.deps-built-v3" ]; then
   echo "Cached static Windows deps already present in $PREFIX_WIN"
   exit 0
 fi
@@ -285,10 +285,6 @@ mkdir -p ffmpeg-build
     --enable-d3d11va \
     --enable-dxva2 \
     --enable-libdav1d \
-    --disable-encoders \
-    --disable-muxers \
-    --disable-devices \
-    --disable-outdevs \
     "${EXTRA_FF_ARGS[@]}" \
     --extra-cflags="-I$PREFIX_WIN/include -O3 -ffunction-sections -fdata-sections" \
     --extra-ldflags="-L$PREFIX_WIN/lib"
@@ -305,6 +301,6 @@ pkg-config --static --cflags --libs \
   libavcodec libavfilter libavformat libavutil libswresample libswscale \
   libass freetype2 fribidi harfbuzz libunibreak dav1d lcms2 libjpeg uchardet lua52 mujs zlib >/dev/null
 
-touch "$PREFIX_POSIX/.deps-built-v2"
+touch "$PREFIX_POSIX/.deps-built-v3"
 rm -rf "$WORKDIR"
 echo "Static Windows dependencies built and verified cleanly in $PREFIX_WIN"
