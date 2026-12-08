@@ -1575,6 +1575,13 @@ static int mp_property_seek_preview_active(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, seek_preview_is_active(mpctx));
 }
 
+static int mp_property_seek_preview_serial(void *ctx, struct m_property *prop,
+                                           int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    return m_property_int64_ro(action, arg, seek_preview_get_serial(mpctx));
+}
+
 static int mp_property_seek_preview_source(void *ctx, struct m_property *prop,
                                            int action, void *arg)
 {
@@ -4898,6 +4905,7 @@ static const struct m_property mp_properties_base[] = {
     {"abr-variant", mp_property_abr_variant},
     {"seek-preview-active", mp_property_seek_preview_active},
     {"seek-preview-source", mp_property_seek_preview_source},
+    {"seek-preview-serial", mp_property_seek_preview_serial},
     M_PROPERTY_ALIAS("fast-http-abr-variant", "abr-variant"),
     {"abr-variants", mp_property_abr_variants},
     {"cache-buffering-state", mp_property_cache_buffering},
@@ -5812,7 +5820,39 @@ static void cmd_seek_preview_show(void *p)
     struct mp_cmd_ctx *cmd = p;
     seek_preview_show(cmd->mpctx, cmd->args[0].v.d,
                       cmd->args[1].v.i, cmd->args[2].v.i,
-                      cmd->args[3].v.i, cmd->args[4].v.i);
+                      cmd->args[3].v.i, cmd->args[4].v.i,
+                      cmd->args[5].v.i != 0);
+}
+
+static void cmd_seek_preview_frame(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct mpv_node *res = &cmd->result;
+    uint8_t *data = NULL;
+    int w = 0, h = 0, stride = 0;
+    double pts = 0;
+    const char *source = NULL;
+    void *tmp = talloc_new(NULL);
+    if (!seek_preview_copy_frame(cmd->mpctx, tmp, &data, &w, &h, &stride,
+                                 &pts, &source)) {
+        talloc_free(tmp);
+        cmd->success = false;
+        return;
+    }
+    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_int64(res, "w", w);
+    node_map_add_int64(res, "h", h);
+    node_map_add_int64(res, "stride", stride);
+    node_map_add_double(res, "pts", pts);
+    node_map_add_string(res, "source", source);
+    node_map_add_string(res, "format", "bgra");
+    struct mpv_byte_array *ba =
+        node_map_add(res, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
+    *ba = (struct mpv_byte_array){
+        .data = talloc_steal(ba, data),
+        .size = (size_t)stride * (size_t)h,
+    };
+    talloc_free(tmp);
 }
 
 static void cmd_seek_preview_hide(void *p)
@@ -8420,7 +8460,10 @@ const struct mp_cmd_def mp_cmds[] = {
         {"y", OPT_INT(v.i)},
         {"w", OPT_INT(v.i), OPTDEF_INT(0)},
         {"h", OPT_INT(v.i), OPTDEF_INT(0)},
+        {"output", OPT_CHOICE(v.i, {"overlay", 0}, {"frame", 1}),
+            OPTDEF_INT(0)},
     }},
+    { "seek-preview-frame", cmd_seek_preview_frame },
     { "seek-preview-hide", cmd_seek_preview_hide },
     { "seek-preview-storyboard", cmd_seek_preview_storyboard, {
         {"action", OPT_CHOICE(v.i, {"clear", 0}, {"add", 1})},

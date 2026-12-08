@@ -18,6 +18,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "options/m_option.h"
 
 struct MPContext;
@@ -50,7 +51,14 @@ void seek_preview_reset(struct MPContext *mpctx);
 void seek_preview_poll(struct MPContext *mpctx);
 
 void seek_preview_show(struct MPContext *mpctx, double pts,
-                       int x, int y, int w, int h);
+                       int x, int y, int w, int h, bool external);
+
+// Copies the last produced preview frame (tight BGRA, no border) into
+// talloc_ctx-owned memory. Only meaningful in external-output mode.
+bool seek_preview_copy_frame(struct MPContext *mpctx, void *talloc_ctx,
+                             uint8_t **data, int *w, int *h, int *stride,
+                             double *pts, const char **source);
+int64_t seek_preview_get_serial(struct MPContext *mpctx);
 void seek_preview_hide(struct MPContext *mpctx);
 void seek_preview_storyboard_clear(struct MPContext *mpctx);
 void seek_preview_storyboard_add(struct MPContext *mpctx, const char *url,

@@ -206,6 +206,12 @@ struct seek_preview_ctx {
 
     // Overlay / telemetry state (main-thread owned)
     bool active;
+    bool external_output; // deliver frames to the host (no OSD overlay)
+    uint8_t *frame_data;  // tightly packed BGRA, no border
+    int frame_w, frame_h, frame_stride;
+    double frame_pts;
+    const char *frame_source;
+    int64_t frame_serial;
     bool remote_unsupported;
     const char *last_source;
     double last_shown_pts;
@@ -686,6 +692,37 @@ static void apply_overlay_buffer(struct seek_preview_ctx *sp,
 {
     struct MPContext *mpctx = sp->mpctx;
     int b = SEEK_PREVIEW_BORDER;
+
+    if (sp->external_output) {
+        int iw = bw - 2 * b;
+        int ih = bh - 2 * b;
+        if (iw <= 0 || ih <= 0)
+            return;
+        uint8_t *copy = malloc((size_t)iw * 4 * (size_t)ih);
+        if (!copy)
+            return;
+        for (int row = 0; row < ih; row++) {
+            memcpy(copy + (size_t)row * (size_t)iw * 4,
+                   bgra + (size_t)(row + b) * (size_t)stride + (size_t)b * 4,
+                   (size_t)iw * 4);
+        }
+        free(sp->frame_data);
+        sp->frame_data = copy;
+        sp->frame_w = iw;
+        sp->frame_h = ih;
+        sp->frame_stride = iw * 4;
+        sp->frame_pts = pts;
+        sp->frame_source = source ? source : "none";
+        sp->frame_serial++;
+        sp->active = true;
+        sp->last_source = sp->frame_source;
+        sp->last_shown_pts = pts;
+        sp->last_w = iw;
+        sp->last_h = ih;
+        mp_notify_property(mpctx, "seek-preview-serial");
+        return;
+    }
+
     struct mp_image *img = mp_image_alloc(IMGFMT_BGRA, bw, bh);
     if (!img)
         return;
@@ -1480,7 +1517,7 @@ void seek_preview_storyboard_add(struct MPContext *mpctx, const char *url,
 }
 
 void seek_preview_show(struct MPContext *mpctx, double pts,
-                       int x, int y, int w, int h)
+                       int x, int y, int w, int h, bool external)
 {
     if (!mpctx || !mpctx->opts || !mpctx->opts->seek_preview_opts)
         return;
@@ -1503,6 +1540,13 @@ void seek_preview_show(struct MPContext *mpctx, double pts,
         sp->tiles = NULL;
         sp->num_tiles = 0;
         sp->cap_tiles = desired_cap;
+    }
+
+    if (sp->external_output != external) {
+        if (sp->active && !sp->external_output)
+            mp_set_internal_overlay(mpctx, MP_INTERNAL_OVERLAY_SEEK_PREVIEW,
+                                    NULL, 0, 0, 0, 0);
+        sp->external_output = external;
     }
 
     if (pts < 0.0 || !isfinite(pts))
@@ -1718,11 +1762,39 @@ void seek_preview_hide(struct MPContext *mpctx)
     mp_mutex_unlock(&sp->lock);
 
     if (sp->active) {
-        mp_set_internal_overlay(mpctx, MP_INTERNAL_OVERLAY_SEEK_PREVIEW,
-                                NULL, 0, 0, 0, 0);
+        if (!sp->external_output)
+            mp_set_internal_overlay(mpctx, MP_INTERNAL_OVERLAY_SEEK_PREVIEW,
+                                    NULL, 0, 0, 0, 0);
         sp->active = false;
         sp->last_source = "none";
     }
+}
+
+bool seek_preview_copy_frame(struct MPContext *mpctx, void *talloc_ctx,
+                             uint8_t **data, int *w, int *h, int *stride,
+                             double *pts, const char **source)
+{
+    struct seek_preview_ctx *sp = mpctx ? mpctx->seek_preview : NULL;
+    if (!sp || !sp->frame_data || sp->frame_w <= 0 || sp->frame_h <= 0)
+        return false;
+    size_t n = (size_t)sp->frame_stride * (size_t)sp->frame_h;
+    uint8_t *copy = talloc_size(talloc_ctx, n);
+    if (!copy)
+        return false;
+    memcpy(copy, sp->frame_data, n);
+    *data = copy;
+    *w = sp->frame_w;
+    *h = sp->frame_h;
+    *stride = sp->frame_stride;
+    *pts = sp->frame_pts;
+    *source = sp->frame_source ? sp->frame_source : "none";
+    return true;
+}
+
+int64_t seek_preview_get_serial(struct MPContext *mpctx)
+{
+    struct seek_preview_ctx *sp = mpctx ? mpctx->seek_preview : NULL;
+    return sp ? sp->frame_serial : 0;
 }
 
 void seek_preview_poll(struct MPContext *mpctx)
@@ -1794,9 +1866,14 @@ void seek_preview_reset(struct MPContext *mpctx)
 
     seek_preview_storyboard_clear(mpctx);
 
+    free(sp->frame_data);
+    sp->frame_data = NULL;
+    sp->frame_w = sp->frame_h = sp->frame_stride = 0;
+
     if (sp->active) {
-        mp_set_internal_overlay(mpctx, MP_INTERNAL_OVERLAY_SEEK_PREVIEW,
-                                NULL, 0, 0, 0, 0);
+        if (!sp->external_output)
+            mp_set_internal_overlay(mpctx, MP_INTERNAL_OVERLAY_SEEK_PREVIEW,
+                                    NULL, 0, 0, 0, 0);
         sp->active = false;
         sp->last_source = "none";
     }
@@ -1842,6 +1919,7 @@ void seek_preview_destroy(struct MPContext *mpctx)
     for (int i = 0; i < SEEK_PREVIEW_SHEET_CACHE; i++)
         free_sheet_entry(&sp->sheets[i]);
     seek_preview_storyboard_clear(mpctx);
+    free(sp->frame_data);
 
     if (sp->main_sws_ctx)
         sws_freeContext(sp->main_sws_ctx);
