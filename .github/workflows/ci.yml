@@ -245,7 +245,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: win-prefix/${{ matrix.arch }}
-          key: win-deps-v1-${{ matrix.arch }}-${{ hashFiles('scripts/build-windows-deps.sh') }}
+          key: win-deps-v2-${{ matrix.arch }}-${{ hashFiles('scripts/build-windows-deps.sh') }}
 
       - name: Build static Windows dependencies (FFmpeg + libass stack)
         run: |
@@ -255,9 +255,10 @@ jobs:
 
       - name: Configure & compile mpv + libmpv
         run: |
-          PREFIX="$PWD/win-prefix/${{ matrix.arch }}"
-          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
-          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          PREFIX_WIN="$(cygpath -m "$PWD/win-prefix/${{ matrix.arch }}")"
+          export MSYS2_ENV_CONV_EXCL="PKG_CONFIG_LIBDIR;PKG_CONFIG_PATH"
+          export PKG_CONFIG_LIBDIR="$PREFIX_WIN/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX_WIN/lib/pkgconfig"
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dstrip=true \
@@ -269,8 +270,8 @@ jobs:
             -Dlua=lua52 \
             -Djavascript=enabled \
             -Dmanpage-build=disabled \
-            -Dc_args="-I$PREFIX/include -O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-L$PREFIX/lib -Wl,--gc-sections"
+            -Dc_args="-I$PREFIX_WIN/include -O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-L$PREFIX_WIN/lib -Wl,--gc-sections"
           meson compile -C mpv/build
 
       - name: Run meson tests
