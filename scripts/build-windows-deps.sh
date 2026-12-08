@@ -169,6 +169,7 @@ cmake --install "libjpeg-turbo-${LIBJPEG_TURBO_VERSION}/build"
 echo "==> [10/13] uchardet $UCHARDET_VERSION"
 fetch_tar "https://www.freedesktop.org/software/uchardet/releases/uchardet-${UCHARDET_VERSION}.tar.xz" "uchardet-${UCHARDET_VERSION}.tar.xz"
 cmake -S "uchardet-${UCHARDET_VERSION}" -B "uchardet-${UCHARDET_VERSION}/build" -G Ninja \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_INSTALL_LIBDIR=lib \
@@ -215,6 +216,7 @@ fetch_tar "https://mujs.com/downloads/mujs-${MUJS_VERSION}.tar.gz" "mujs-${MUJS_
 (
   cd "mujs-${MUJS_VERSION}"
   make -j"$NPROC" CC="$CC" AR="$AR" CFLAGS="-O3 -ffunction-sections -fdata-sections -I." build/release/libmujs.a
+  "$RANLIB" build/release/libmujs.a
   cp -p mujs.h "$PREFIX/include/"
   cp -p build/release/libmujs.a "$PREFIX/lib/"
 )
