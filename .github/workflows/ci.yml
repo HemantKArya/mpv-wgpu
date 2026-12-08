@@ -231,17 +231,12 @@ jobs:
         with:
           msystem: ${{ matrix.msys }}
           update: true
-          install: zip pacman-contrib
+          install: zip pacman-contrib make nasm
           pacboy: >-
-            autoconf:p
-            automake:p
             ca-certificates:p
             cc:p
             cmake:p
-            libtool:p
-            make:p
             meson:p
-            nasm:p
             ninja:p
             pkgconf:p
             python:p
