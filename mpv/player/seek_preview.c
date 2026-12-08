@@ -36,6 +36,7 @@
 #include "options/options.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
+#include "player/command.h"
 #include "player/core.h"
 #include "player/seek_preview.h"
 #include "stream/network.h"
