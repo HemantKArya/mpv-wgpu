@@ -233,40 +233,49 @@ jobs:
           update: true
           install: zip pacman-contrib
           pacboy: >-
+            autoconf:p
+            automake:p
             ca-certificates:p
             cc:p
-            ffmpeg:p
-            libass:p
-            libarchive:p
-            libdvdnav:p
-            lcms2:p
-            libbluray:p
-            libjpeg-turbo:p
-            luajit:p
+            cmake:p
+            libtool:p
+            make:p
             meson:p
-            mujs:p
+            nasm:p
             ninja:p
             pkgconf:p
             python:p
-            rubberband:p
             rust:p
-            uchardet:p
-            zimg:p
+
+      - uses: actions/cache@v4
+        with:
+          path: win-prefix/${{ matrix.arch }}
+          key: win-deps-v1-${{ matrix.arch }}-${{ hashFiles('scripts/build-windows-deps.sh') }}
+
+      - name: Build static Windows dependencies (FFmpeg + libass stack)
+        run: |
+          bash scripts/build-windows-deps.sh \
+            --prefix "$PWD/win-prefix/${{ matrix.arch }}" \
+            --arch "${{ matrix.arch }}"
 
       - name: Configure & compile mpv + libmpv
         run: |
+          PREFIX="$PWD/win-prefix/${{ matrix.arch }}"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dstrip=true \
+            --prefer-static \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=luajit \
+            -Dlua=lua52 \
             -Djavascript=enabled \
             -Dmanpage-build=disabled \
-            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-Wl,--gc-sections"
+            -Dc_args="-I$PREFIX/include -O3 -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-L$PREFIX/lib -Wl,--gc-sections"
           meson compile -C mpv/build
 
       - name: Run meson tests
@@ -281,7 +290,7 @@ jobs:
             --out-dir bundle-dlls \
             --mingw-prefix "${MINGW_PREFIX:-/${{ matrix.msys }}}" \
             mpv/build/libmpv-2.dll mpv/build/mpv.exe
-          llvm-strip --strip-unneeded bundle-dlls/*.dll || true
+          find bundle-dlls -maxdepth 1 -name '*.dll' -exec llvm-strip --strip-unneeded {} + || true
           python3 scripts/generate-windows-implib.py \
             --dll mpv/build/libmpv-2.dll \
             --def-out mpv/build/mpv.def \

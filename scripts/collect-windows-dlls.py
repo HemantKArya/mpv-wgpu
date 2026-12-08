@@ -212,11 +212,10 @@ def main() -> int:
 
     if not copied:
         print(
-            f"Error: zero MSYS2 runtime DLLs collected from '{mingw_bin}' -- "
-            "refusing to produce an empty runtime bundle.",
-            file=sys.stderr,
+            f"0 extra MSYS2 runtime DLLs required from '{mingw_bin}' "
+            "(all non-system dependencies are statically linked)."
         )
-        return 1
+        return 0
 
     print(f"Collected {len(copied)} MSYS2 runtime DLLs from {mingw_bin}:")
     for name in sorted(copied):
