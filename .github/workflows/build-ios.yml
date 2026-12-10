@@ -192,6 +192,7 @@ jobs:
             --buildtype=release \
             --default-library=static \
             -Drust-target=${{ matrix.rust_target }} \
+            -Drust-http3=true \
             -Dcplayer=false \
             -Dlibmpv=true \
             -Daudiounit=enabled \

@@ -56,6 +56,7 @@ jobs:
             --buildtype=release \
             -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
+            -Drust-http3=true \
             -Dtests=true \
             -Dcplayer=true \
             -Dlibmpv=true \

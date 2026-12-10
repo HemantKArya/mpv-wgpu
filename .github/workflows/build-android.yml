@@ -282,6 +282,7 @@ jobs:
             -Dstrip=true \
             --default-library=shared \
             -Drust-target=${{ matrix.rust_target }} \
+            -Drust-http3=true \
             -Dcplayer=false \
             -Dlibmpv=true \
             -Dandroid-media-ndk=auto \

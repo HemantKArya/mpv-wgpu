@@ -39,7 +39,7 @@ Sequential HTTP applies backpressure when its unread RAM window is full. The dis
 | `--http-disk-cache-mb=<16..4096>` | `--fast-http-disk-cache-mb` | `256` | Maximum disk spool size in MiB. |
 | `--http-stall-timeout=<0.5..120.0>` | `--fast-http-stall-timeout` | `8.0` | Per-read idle stall watchdog timeout in seconds. |
 | `--http-prefetch-tail=<yes\|no>` | `--fast-http-prefetch-tail` | `yes` | Speculatively prefetches container tail bytes (MP4 `moov` / MKV cues). |
-| `--http-http3=<yes\|no>` | `--fast-http-http3` | `no` | Uses experimental direct HTTP/3 when built with Meson `-Drust-http3=true`. Requests through proxies use the regular HTTP client. |
+| `--http-http3=<yes\|no>` | `--fast-http-http3` | `no` | Uses experimental direct HTTP/3 with servers that support it. Release builds include it. Source builds can enable it with Meson `-Drust-http3=true`. Requests through proxies use the regular HTTP client. |
 | `--abr=<auto\|no\|yes>` | `--fast-http-abr` | `auto` | Controls native HLS/DASH adaptive bitrate handling. |
 | `--abr-mode=<mode>` | `--fast-http-abr-mode` | `auto` | ABR selection mode: `auto`, `max-height`, `max-bitrate`, or `manual`. |
 | `--abr-cap=<int64>` | `--fast-http-abr-cap` | `0` | Optional height or bitrate cap (depending on `--abr-mode`). |

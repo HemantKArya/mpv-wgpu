@@ -136,7 +136,7 @@ meson setup "$build" "$root/mpv" --cross-file "$cross_file" --wrap-mode=nofallba
     --buildtype=release --prefer-static --default-library=shared \
     -Dc_args="$CFLAGS $section_flags" -Dcpp_args="$CXXFLAGS $section_flags" \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
-    -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
+    -Drust-target="$FFBUILD_RUST_TARGET" -Drust-http3=true -Dtests=true -Dcplayer=true -Dlibmpv=true \
     -Dlua=luajit -Dmanpage-build=disabled -Dwin32-smtc=enabled \
     -D{amf,d3d11,dvda,dvdnav,gl,iconv,javascript,jpeg,lcms2,libarchive,libbluray,libcurl,rubberband}=enabled \
     -D{sdl2-audio,sdl2-gamepad,sdl2-video,shaderc,sixel,spirv-cross,uchardet,vapoursynth,vulkan,zimg}=enabled
