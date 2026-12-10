@@ -85,6 +85,7 @@ WINDOWS_SYSTEM_DLLS = frozenset({
     "wsock32.dll",
     "ws2_32.dll",
     "wtsapi32.dll",
+    "xmllite.dll",
 })
 
 

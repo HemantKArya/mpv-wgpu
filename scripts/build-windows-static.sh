@@ -60,6 +60,11 @@ fetch "https://github.com/libarchive/libarchive/releases/download/v$archive/liba
 cmake_static "libarchive-$archive" \
     -DENABLE_{CAT,CPIO,TAR,TEST,UNZIP,LIBXML2,OPENSSL,PCRE2POSIX}=OFF
 
+jpeg=3.1.0
+fetch "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$jpeg/libjpeg-turbo-$jpeg.tar.gz"
+cmake_static "libjpeg-turbo-$jpeg" -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
+    -DWITH_TURBOJPEG=OFF
+
 uchardet=0.0.8
 fetch "https://www.freedesktop.org/software/uchardet/releases/uchardet-$uchardet.tar.xz"
 cmake_static "uchardet-$uchardet" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -110,6 +115,6 @@ meson setup "$build" "$root/mpv" --cross-file /cross.meson --wrap-mode=nofallbac
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
     -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
     -Dlua=lua52 -Dmanpage-build=disabled \
-    -D{d3d11,gl,iconv,javascript,lcms2,libarchive,libcurl,shaderc,spirv-cross,uchardet,vulkan}=enabled
+    -D{d3d11,gl,iconv,javascript,jpeg,lcms2,libarchive,libcurl,shaderc,spirv-cross,uchardet,vulkan}=enabled
 meson compile -C "$build" -j "$jobs"
 echo "::endgroup::"

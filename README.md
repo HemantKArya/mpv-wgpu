@@ -100,6 +100,8 @@ cargo test --workspace -- --test-threads=1
 
 Install Meson, Ninja, a C compiler, Rust, and the development libraries for FFmpeg, libass and libplacebo 7.387.0 or newer. The [upstream mpv build guide](mpv/README.md#compilation) lists platform graphics dependencies. When libplacebo is unavailable as a system package, run `bash scripts/fetch-libplacebo.sh` to give Meson the pinned source.
 
+Windows release builds use pinned FFmpeg-Builds cross toolchains and static third-party libraries. The player ZIP contains `mpv.exe` and its console launcher `mpv.com`. The SDK supplies `bin/libmpv-2.dll`, headers, and import libraries. Vulkan uses the loader provided by the system's graphics driver when available.
+
 The CLI remains `mpv` and the SDK retains the standard libmpv library names and headers.
 ```bash
 meson setup mpv/build mpv -Dlibmpv=true -Dtests=true
