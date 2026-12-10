@@ -70,7 +70,8 @@ sed -i "/^Libs:/s/$/ $cxx_runtime/" "$FFBUILD_PREFIX/lib/pkgconfig/uchardet.pc"
 luajit=b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
 fetch "https://github.com/LuaJIT/LuaJIT/archive/$luajit.tar.gz"
 sed -i '/^Libs\.private/d' "$work/LuaJIT-$luajit/etc/luajit.pc"
-make -C "$work/LuaJIT-$luajit" -j"$jobs" TARGET_SYS=Windows PREFIX="$FFBUILD_PREFIX" \
+# The amalg target cleans generated files, so it must finish before install.
+make -C "$work/LuaJIT-$luajit" -j1 TARGET_SYS=Windows PREFIX="$FFBUILD_PREFIX" \
     HOST_CC="$HOST_CC" CFLAGS="$HOST_CFLAGS" CROSS="$FFBUILD_CROSS_PREFIX" \
     TARGET_CFLAGS="$CFLAGS" BUILDMODE=static XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT \
     FILE_T=luajit.exe INSTALL_DEP=src/luajit.exe amalg install
