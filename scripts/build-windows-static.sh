@@ -35,6 +35,74 @@ cmake_static() {
     cmake --install "$work/$source/build"
 }
 
+echo "::group::Build mpv dependencies"
+archive=3.8.5
+fetch "https://github.com/libarchive/libarchive/releases/download/v$archive/libarchive-$archive.tar.xz"
+cmake_static "libarchive-$archive" \
+    -DENABLE_{CAT,CPIO,TAR,TEST,UNZIP,LIBXML2,OPENSSL,PCRE2POSIX}=OFF
+
+jpeg=3.1.0
+fetch "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$jpeg/libjpeg-turbo-$jpeg.tar.gz"
+cmake_static "libjpeg-turbo-$jpeg" -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
+    -DWITH_TURBOJPEG=OFF
+
+sixel=c6df738c808e73d60ef641f9561c8158e3ec9543
+fetch "https://github.com/saitoha/libsixel/archive/$sixel.tar.gz"
+pushd "$work/libsixel-$sixel"
+./configure --prefix="$FFBUILD_PREFIX" --host="$FFBUILD_TOOLCHAIN" --disable-shared \
+    --disable-{img2sixel,sixel2png,python} --without-{jpeg,libcurl,png}
+make -j"$jobs"
+make install
+popd
+
+uchardet=0.0.8
+fetch "https://www.freedesktop.org/software/uchardet/releases/uchardet-$uchardet.tar.xz"
+cmake_static "uchardet-$uchardet" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DBUILD_STATIC=ON -DBUILD_BINARY=OFF
+# The archive has a C API and is implemented in C++.
+if [[ "$FFBUILD_RUST_TARGET" == *-gnullvm ]]; then
+    cxx_runtime=-lc++
+else
+    cxx_runtime=-lstdc++
+fi
+sed -i "/^Libs:/s/$/ $cxx_runtime/" "$FFBUILD_PREFIX/lib/pkgconfig/uchardet.pc"
+
+luajit=b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+fetch "https://github.com/LuaJIT/LuaJIT/archive/$luajit.tar.gz"
+sed -i '/^Libs\.private/d' "$work/LuaJIT-$luajit/etc/luajit.pc"
+make -C "$work/LuaJIT-$luajit" -j"$jobs" TARGET_SYS=Windows PREFIX="$FFBUILD_PREFIX" \
+    HOST_CC="$HOST_CC" CFLAGS="$HOST_CFLAGS" CROSS="$FFBUILD_CROSS_PREFIX" \
+    TARGET_CFLAGS="$CFLAGS" BUILDMODE=static XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT \
+    FILE_T=luajit.exe INSTALL_DEP=src/luajit.exe amalg install
+
+mujs=1.3.5
+fetch "https://mujs.com/downloads/mujs-$mujs.tar.gz"
+make -C "$work/mujs-$mujs" -j"$jobs" CC="$CC" AR="$AR" build/release/libmujs.a
+"$RANLIB" "$work/mujs-$mujs/build/release/libmujs.a"
+install -Dm644 "$work/mujs-$mujs/build/release/libmujs.a" "$FFBUILD_PREFIX/lib/libmujs.a"
+install -Dm644 "$work/mujs-$mujs/mujs.h" "$FFBUILD_PREFIX/include/mujs.h"
+cat > "$FFBUILD_PREFIX/lib/pkgconfig/mujs.pc" <<EOF
+Name: MuJS
+Description: MuJS JavaScript runtime
+Version: $mujs
+Libs: -L$FFBUILD_PREFIX/lib -lmujs -lm
+Cflags: -I$FFBUILD_PREFIX/include
+EOF
+
+# Generate Windows Runtime projection headers for system media controls.
+cppwinrt=2.0.250303.1
+fetch "https://github.com/microsoft/cppwinrt/archive/$cppwinrt.tar.gz"
+git clone --quiet --depth 1 --filter=blob:none --sparse -b 73 \
+    https://github.com/microsoft/windows-rs.git "$work/windows-rs"
+git -C "$work/windows-rs" sparse-checkout set crates/libs/bindgen/default
+CFLAGS="$HOST_CFLAGS" CXXFLAGS="$HOST_CXXFLAGS" LDFLAGS= \
+    cmake -S "$work/cppwinrt-$cppwinrt" -B "$work/cppwinrt-build" -G Ninja \
+    -DCMAKE_CXX_COMPILER="$HOST_CXX" -DCPPWINRT_BUILD_VERSION="$cppwinrt"
+cmake --build "$work/cppwinrt-build" --target cppwinrt --parallel "$jobs"
+"$work/cppwinrt-build/cppwinrt" -input "$work/windows-rs/crates/libs/bindgen/default" \
+    -output "$FFBUILD_PREFIX/include"
+echo "::endgroup::"
+
 echo "::group::Build FFmpeg"
 # The image profile follows FFmpeg git and includes flags absent from older releases.
 ffmpeg=f5326266c916fea1288df0957d09de293f14adec
@@ -56,66 +124,6 @@ make install
 popd
 echo "::endgroup::"
 
-echo "::group::Build mpv dependencies"
-archive=3.8.5
-fetch "https://github.com/libarchive/libarchive/releases/download/v$archive/libarchive-$archive.tar.xz"
-cmake_static "libarchive-$archive" \
-    -DENABLE_{CAT,CPIO,TAR,TEST,UNZIP,LIBXML2,OPENSSL,PCRE2POSIX}=OFF
-
-jpeg=3.1.0
-fetch "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$jpeg/libjpeg-turbo-$jpeg.tar.gz"
-cmake_static "libjpeg-turbo-$jpeg" -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
-    -DWITH_TURBOJPEG=OFF
-
-sixel=1.10.3
-fetch "https://github.com/libsixel/libsixel/archive/refs/tags/v$sixel.tar.gz"
-meson setup "$work/libsixel-build" "$work/libsixel-$sixel" --cross-file "$cross_file" \
-    --prefix "$FFBUILD_PREFIX" --libdir lib --default-library=static \
-    -D{img2sixel,sixel2png,gd,jpeg,png}=disabled
-meson compile -C "$work/libsixel-build" -j "$jobs"
-meson install -C "$work/libsixel-build"
-
-uchardet=0.0.8
-fetch "https://www.freedesktop.org/software/uchardet/releases/uchardet-$uchardet.tar.xz"
-cmake_static "uchardet-$uchardet" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-    -DBUILD_STATIC=ON -DBUILD_BINARY=OFF
-# The archive has a C API and is implemented in C++.
-if [[ "$FFBUILD_RUST_TARGET" == *-gnullvm ]]; then
-    cxx_runtime=-lc++
-else
-    cxx_runtime=-lstdc++
-fi
-sed -i "/^Libs:/s/$/ $cxx_runtime/" "$FFBUILD_PREFIX/lib/pkgconfig/uchardet.pc"
-
-lua=5.2.4
-fetch "https://www.lua.org/ftp/lua-$lua.tar.gz"
-make -C "$work/lua-$lua/src" -j"$jobs" CC="$CC" AR="$AR rcu" RANLIB="$RANLIB" liblua.a
-install -Dm644 "$work/lua-$lua/src/liblua.a" "$FFBUILD_PREFIX/lib/liblua.a"
-install -Dm644 -t "$FFBUILD_PREFIX/include/lua5.2" \
-    "$work/lua-$lua/src/"{lua.h,luaconf.h,lualib.h,lauxlib.h}
-cat > "$FFBUILD_PREFIX/lib/pkgconfig/lua52.pc" <<EOF
-Name: Lua
-Description: Lua 5.2 scripting runtime
-Version: $lua
-Libs: -L$FFBUILD_PREFIX/lib -llua
-Cflags: -I$FFBUILD_PREFIX/include/lua5.2
-EOF
-
-mujs=1.3.5
-fetch "https://mujs.com/downloads/mujs-$mujs.tar.gz"
-make -C "$work/mujs-$mujs" -j"$jobs" CC="$CC" AR="$AR" build/release/libmujs.a
-"$RANLIB" "$work/mujs-$mujs/build/release/libmujs.a"
-install -Dm644 "$work/mujs-$mujs/build/release/libmujs.a" "$FFBUILD_PREFIX/lib/libmujs.a"
-install -Dm644 "$work/mujs-$mujs/mujs.h" "$FFBUILD_PREFIX/include/mujs.h"
-cat > "$FFBUILD_PREFIX/lib/pkgconfig/mujs.pc" <<EOF
-Name: MuJS
-Description: MuJS JavaScript runtime
-Version: $mujs
-Libs: -L$FFBUILD_PREFIX/lib -lmujs -lm
-Cflags: -I$FFBUILD_PREFIX/include
-EOF
-echo "::endgroup::"
-
 echo "::group::Build mpvx"
 # Keep libmpv itself a DLL and take all third-party libraries from the static
 # cross prefix. The image's libplacebo does not link a separate Rust libdovi.
@@ -128,7 +136,7 @@ meson setup "$build" "$root/mpv" --cross-file "$cross_file" --wrap-mode=nofallba
     -Dc_args="$CFLAGS $section_flags" -Dcpp_args="$CXXFLAGS $section_flags" \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
     -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
-    -Dlua=lua52 -Dmanpage-build=disabled \
+    -Dlua=luajit -Dmanpage-build=disabled -Dwin32-smtc=enabled \
     -D{amf,d3d11,dvda,dvdnav,gl,iconv,javascript,jpeg,lcms2,libarchive,libbluray,libcurl,rubberband}=enabled \
     -D{sdl2-audio,sdl2-gamepad,sdl2-video,shaderc,sixel,spirv-cross,uchardet,vapoursynth,vulkan,zimg}=enabled
 meson compile -C "$build" -j "$jobs"
