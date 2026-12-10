@@ -46,7 +46,7 @@ read -r -a target_flags <<< "$FFBUILD_TARGET_FLAGS"
     --ar="$AR" --ranlib="$RANLIB" --nm="$NM" \
     --extra-cflags="$CFLAGS $FF_CFLAGS" --extra-ldflags="$LDFLAGS $FF_LDFLAGS" \
     --extra-libs="$FF_LIBS" \
-    --enable-static --disable-shared --disable-doc --disable-programs \
+    --enable-static --disable-shared --disable-debug --disable-doc --disable-programs \
     --enable-gpl --enable-version3 --enable-schannel --enable-libdav1d \
     --enable-d3d11va --enable-dxva2 "${gpu_flags[@]}"
 make -j"$jobs"
@@ -112,7 +112,12 @@ echo "::group::Build mpvx"
 # FFmpeg also uses the toolchain's POSIX clock functions on Windows. Link
 # pthread into every target, including tests that only link libavutil.
 link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static -pthread"
-meson setup "$build" "$root/mpv" --cross-file /cross.meson --wrap-mode=nofallback \
+mkdir -p "$build"
+# Run target executables on the native Windows test jobs. In particular, stop
+# the x64 image's Wine wrapper from running Meson's compiler sanity check.
+cross_file="$build/portable-cross.meson"
+sed '/^exe_wrapper[[:space:]]*=/d' /cross.meson > "$cross_file"
+meson setup "$build" "$root/mpv" --cross-file "$cross_file" --wrap-mode=nofallback \
     --buildtype=release --prefer-static --default-library=shared \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
     -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
