@@ -883,14 +883,16 @@ if features['avfoundation']
     sources += files('audio/out/ao_avfoundation.m')
 endif
 
+# Only the macOS SDK exposes the Core Audio hardware abstraction layer.
+coreaudio_hal = darwin and cc.has_header_symbol('CoreAudio/CoreAudio.h', 'AudioDeviceID')
+features += {'coreaudio-hal': coreaudio_hal}
+coreaudio_opt = get_option('coreaudio').require(coreaudio_hal)
 coreaudio = dependency('appleframeworks', modules: ['CoreFoundation', 'CoreAudio',
-                       'AudioUnit', 'AudioToolbox'], required: get_option('coreaudio'))
+                       'AudioUnit', 'AudioToolbox'], required: coreaudio_opt)
 features += {'coreaudio': coreaudio.found()}
 if features['coreaudio']
     dependencies += coreaudio
-    sources += files('audio/out/ao_coreaudio.c',
-                     'audio/out/ao_coreaudio_exclusive.c',
-                     'audio/out/ao_coreaudio_properties.c')
+    sources += files('audio/out/ao_coreaudio.c', 'audio/out/ao_coreaudio_exclusive.c')
 endif
 
 if features['audiounit'] or features['coreaudio'] or features['avfoundation']
@@ -898,7 +900,8 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
                      'audio/out/ao_coreaudio_utils.c')
 endif
 
-if features['avfoundation']
+if coreaudio_hal and (features['coreaudio'] or features['avfoundation'])
+    dependencies += dependency('appleframeworks', modules: ['CoreAudio'])
     sources += files('audio/out/ao_coreaudio_properties.c')
 endif
 
