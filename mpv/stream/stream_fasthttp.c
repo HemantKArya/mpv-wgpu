@@ -469,6 +469,9 @@ static int open_f(struct stream *s)
     if (!opts || !opts->enabled)
         return STREAM_NO_MATCH;
 
+    if (opts->http3 && !HAVE_RUST_HTTP3)
+        MP_WARN(s, "HTTP/3 is unavailable in this build, using HTTP/1.1 or HTTP/2.\n");
+
     struct mp_network_opts *net_opts = mp_get_config_group(s, s->global, &mp_network_conf);
     if (net_opts && (net_opts->tls_ca_file ||
                      net_opts->tls_cert_file || net_opts->tls_key_file))

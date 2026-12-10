@@ -15,7 +15,7 @@ def copy_changed(source, destination):
 
 
 def main():
-    cargo, workspace, target_dir, target, out_dir, archive, *crates = sys.argv[1:]
+    cargo, workspace, target_dir, target, out_dir, archive, features, *crates = sys.argv[1:]
     workspace = Path(workspace).resolve()
     target_dir = Path(target_dir).resolve()
     out_dir = Path(out_dir)
@@ -31,6 +31,13 @@ def main():
 
     env = os.environ.copy()
     env.pop("CARGO_BUILD_TARGET", None)
+    if features:
+        command.extend(["--features", features])
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            flags = env["CARGO_ENCODED_RUSTFLAGS"]
+            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, (flags, "--cfg=reqwest_unstable")))
+        else:
+            env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " --cfg=reqwest_unstable").strip()
     subprocess.run(command, env=env, check=True)
     copy_changed(artifacts / "release" / archive, out_dir / archive)
     for crate in crates:

@@ -10,6 +10,7 @@ build="$root/mpv/build"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 jobs="${MPVX_BUILD_JOBS:-$(nproc)}"
+section_flags="-ffunction-sections -fdata-sections"
 
 fetch() {
     local url="$1"
@@ -44,7 +45,7 @@ read -r -a target_flags <<< "$FFBUILD_TARGET_FLAGS"
 ./configure --prefix="$FFBUILD_PREFIX" "${target_flags[@]}" \
     --pkg-config-flags=--static --cc="$CC" --cxx="$CXX" \
     --ar="$AR" --ranlib="$RANLIB" --nm="$NM" \
-    --extra-cflags="$CFLAGS $FF_CFLAGS" --extra-ldflags="$LDFLAGS $FF_LDFLAGS" \
+    --extra-cflags="$CFLAGS $FF_CFLAGS $section_flags" --extra-ldflags="$LDFLAGS $FF_LDFLAGS" \
     --extra-libs="$FF_LIBS" \
     --enable-static --disable-shared --disable-debug --disable-doc --disable-programs \
     --enable-gpl --enable-version3 --enable-schannel --enable-libdav1d \
@@ -111,7 +112,7 @@ echo "::group::Build mpvx"
 # cross prefix. The image's libplacebo does not link a separate Rust libdovi.
 # FFmpeg also uses the toolchain's POSIX clock functions on Windows. Link
 # pthread into every target, including tests that only link libavutil.
-link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static -pthread"
+link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static -pthread -Wl,--gc-sections"
 mkdir -p "$build"
 # Run target executables on the native Windows test jobs. In particular, stop
 # the x64 image's Wine wrapper from running Meson's compiler sanity check.
@@ -119,6 +120,7 @@ cross_file="$build/portable-cross.meson"
 sed '/^exe_wrapper[[:space:]]*=/d' /cross.meson > "$cross_file"
 meson setup "$build" "$root/mpv" --cross-file "$cross_file" --wrap-mode=nofallback \
     --buildtype=release --prefer-static --default-library=shared \
+    -Dc_args="$CFLAGS $section_flags" -Dcpp_args="$CXXFLAGS $section_flags" \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
     -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
     -Dlua=lua52 -Dmanpage-build=disabled \

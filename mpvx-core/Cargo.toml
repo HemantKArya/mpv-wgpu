@@ -8,6 +8,9 @@ description = "Static Rust extensions for mpvx"
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+http3 = ["mpv-net/http3"]
+
 [dependencies]
 mpv-audio = { path = "../mpv-audio" }
 mpv-cache = { path = "../mpv-cache" }

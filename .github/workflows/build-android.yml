@@ -317,5 +317,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dist-android-${{ matrix.abi }}
+          compression-level: 0
           path: dist/libmpv-android-${{ matrix.abi }}.tar.gz
           if-no-files-found: error

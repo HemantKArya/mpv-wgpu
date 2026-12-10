@@ -288,7 +288,8 @@ sources = files(
     'ta/ta_utils.c',
 )
 
-features += {'rust-audio': get_option('rust-audio')}
+features += {'rust-audio': get_option('rust-audio'),
+             'rust-http3': get_option('rust-http3')}
 if features['rust-audio']
     sources += files('audio/filter/af_scaletempo2_rust.c', 'audio/out/buffer_rust.c')
 else

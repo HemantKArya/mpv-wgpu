@@ -93,6 +93,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dist-macos-${{ matrix.arch }}
+          compression-level: 0
           path: |
             dist/libmpv-macos-${{ matrix.arch }}.tar.gz
             dist/mpv-macos-${{ matrix.arch }}.tar.gz

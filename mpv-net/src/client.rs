@@ -215,6 +215,11 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         8.0
     };
 
+    // QUIC is a direct UDP transport. Keep proxy and HTTP/1-only requests
+    // on the normal HTTP client even when the caller enables HTTP/3.
+    let enable_http3 =
+        cfg!(feature = "http3") && cfg.enable_http3 && !proxied && !cfg.proxy_http1_only;
+
     let key = ClientKey {
         user_agent: cfg.user_agent.clone(),
         referer: cfg.referer.clone(),
@@ -226,7 +231,7 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
         stall_timeout_ms: (stall_secs * 1000.0).round() as u64,
         tls_verify: cfg.tls_verify,
         cookie_header: cfg.cookie_header.clone(),
-        enable_http3: cfg.enable_http3,
+        enable_http3,
     };
 
     let pool = CLIENT_POOL.get_or_init(|| Mutex::new(Vec::new()));
@@ -295,7 +300,7 @@ pub fn build_http_client(cfg: &NetClientConfig) -> Result<Client, String> {
     }
 
     #[cfg(feature = "http3")]
-    if cfg.enable_http3 {
+    if enable_http3 {
         builder = builder.http3_prior_knowledge();
     }
 

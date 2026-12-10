@@ -21,6 +21,7 @@ option('libarchive', type: 'feature', value: 'auto', description: 'libarchive wr
 option('libavdevice', type: 'feature', value: 'auto', description: 'libavdevice')
 option('libbluray', type: 'feature', value: 'auto', description: 'Bluray support')
 option('rust-audio', type: 'boolean', value: true, description: 'Use Rust audio staging and scaletempo2')
+option('rust-http3', type: 'boolean', value: false, description: 'Build experimental direct HTTP/3 support')
 option('rust-target', type: 'string', value: '', description: 'Rust target triple for cross compilation')
 option('libcurl', type: 'feature', value: 'auto', description: 'libcurl-based stream backend')
 option('lua',

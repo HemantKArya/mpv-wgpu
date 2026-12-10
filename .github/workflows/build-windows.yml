@@ -63,7 +63,10 @@ jobs:
           bash scripts/verify-archive.sh "dist/libmpv-windows-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
 
       - name: Prepare native Windows tests
-        run: python3 scripts/test-windows-packages.py stage mpv mpv/build windows-tests
+        run: |
+          python3 scripts/test-windows-packages.py stage mpv mpv/build windows-tests
+          find windows-tests -name '*.exe' -exec "${FFBUILD_CROSS_PREFIX}strip" --strip-unneeded {} +
+          du -h dist/* >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload native tests
         uses: actions/upload-artifact@v4
@@ -76,6 +79,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dist-windows-${{ matrix.arch }}
+          compression-level: 0
           path: |
             dist/libmpv-windows-${{ matrix.arch }}.tar.gz
             dist/mpv-windows-${{ matrix.arch }}.zip

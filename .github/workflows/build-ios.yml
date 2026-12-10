@@ -219,5 +219,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          compression-level: 0
           path: dist/libmpv-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
