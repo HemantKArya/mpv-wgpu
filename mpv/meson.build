@@ -1498,6 +1498,7 @@ ios_gl = cc.has_header_symbol('OpenGLES/ES3/glext.h', 'GL_RGB32F', required:
     get_option('ios-gl').require(darwin))
 features += {'ios-gl': ios_gl}
 if features['ios-gl']
+    dependencies += dependency('appleframeworks', modules: ['CoreVideo', 'OpenGLES'])
     sources += files('video/out/hwdec/hwdec_ios_gl.m')
 endif
 
@@ -1571,8 +1572,8 @@ if features['vdpau'] and features['vdpau-gl-x11']
 endif
 
 videotoolbox_gl = get_option('videotoolbox-gl').require(
-    features['gl-cocoa'] or features['ios-gl'],
-    error_message: 'gl-cocoa nor ios-gl could be found!',
+    features['gl-cocoa'],
+    error_message: 'macOS OpenGL (gl-cocoa) was not found!',
 )
 features += {'videotoolbox-gl': videotoolbox_gl.allowed()}
 corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
