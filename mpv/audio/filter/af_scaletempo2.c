@@ -180,6 +180,8 @@ static void af_scaletempo2_reset(struct mp_filter *f)
 static void af_scaletempo2_destroy(struct mp_filter *f)
 {
     struct priv *p = f->priv;
+    if (p->data)
+        mp_scaletempo2_destroy(p->data);
     TA_FREEP(&p->data);
     TA_FREEP(&p->pending);
 }

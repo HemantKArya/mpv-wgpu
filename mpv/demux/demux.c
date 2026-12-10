@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <libavcodec/avcodec.h>
 #include "cache.h"
 #include "config.h"
 #include "options/m_config.h"
@@ -100,6 +101,7 @@ const struct m_sub_options demux_conf = {
         {"cache", OPT_CHOICE(enable_cache,
             {"no", 0}, {"auto", -1}, {"yes", 1})},
         {"cache-on-disk", OPT_BOOL(disk_cache)},
+        {"low-memory", OPT_BOOL(low_memory)},
         {"demuxer-readahead-secs", OPT_DOUBLE(min_secs), M_RANGE(0, DBL_MAX)},
         {"demuxer-hysteresis-secs", OPT_DOUBLE(hyst_secs), M_RANGE(0, DBL_MAX)},
         {"demuxer-hysteresis-bytes", OPT_BYTE_SIZE(hyst_bytes),
@@ -139,7 +141,7 @@ const struct m_sub_options demux_conf = {
     .defaults = &(const struct demux_opts){
         .enable_cache = -1, // auto
         .max_bytes = 150 * 1024 * 1024,
-        .max_bytes_bw = 50 * 1024 * 1024,
+        .max_bytes_bw = 150 * 1024 * 1024,
         .donate_fw = true,
         .min_secs = 1.0,
         .min_secs_cache = 1000.0 * 60 * 60,
@@ -247,6 +249,7 @@ struct demux_internal {
 
     atomic_bool seeking;        // there's a seek queued; read unlocked
                                 // by demux_read_interrupted()
+    bool seeking_for_resume;    // true when seeking silently to resume a cached range
     int seek_flags;             // flags for next seek (if seeking==true)
     double seek_pts;
 
@@ -306,6 +309,10 @@ struct demux_internal {
     int64_t hack_unbuffered_read_bytes;  // for demux_get_bytes_read_hack()
     int64_t cache_unbuffered_read_bytes; // for demux_reader_state.bytes_per_second
     int64_t byte_level_seeks;            // for demux_reader_state.byte_level_seeks
+    bool has_fasthttp_stats;
+    struct stream_fasthttp_stats fasthttp_stats;
+    bool has_abr_variants;
+    struct stream_abr_variants abr_variants;
 };
 
 struct timed_metadata {
@@ -638,6 +645,11 @@ static void update_seek_ranges(struct demux_cached_range *range)
         struct demux_queue *queue = range->streams[n];
 
         if (queue->ds->selected && queue->ds->eager) {
+            bool empty = queue->is_eof && !queue->head;
+            if (queue->seek_start == MP_NOPTS_VALUE &&
+                queue->seek_end == MP_NOPTS_VALUE && !empty)
+                goto broken;
+
             if (queue->is_bof) {
                 min_start_pts = MP_PTS_MIN(min_start_pts, queue->seek_start);
             } else {
@@ -654,10 +666,7 @@ static void update_seek_ranges(struct demux_cached_range *range)
             range->is_eof &= queue->is_eof;
             range->is_bof &= queue->is_bof;
 
-            bool empty = queue->is_eof && !queue->head;
-            if (queue->seek_start >= queue->seek_end && !empty &&
-                !(queue->seek_start == queue->seek_end &&
-                  queue->seek_start != MP_NOPTS_VALUE))
+            if (queue->seek_start >= queue->seek_end && !empty)
                 goto broken;
         }
     }
@@ -666,6 +675,9 @@ static void update_seek_ranges(struct demux_cached_range *range)
         range->seek_end = max_end_pts;
     if (range->is_bof)
         range->seek_start = min_start_pts;
+
+    if (range->seek_start == MP_NOPTS_VALUE || range->seek_end == MP_NOPTS_VALUE)
+        goto broken;
 
     // Sparse (subtitle) stream behavior is not very clearly defined, but
     // usually we don't want it to restrict the range of other streams. For
@@ -1849,7 +1861,8 @@ static void attempt_range_joining(struct demux_internal *in)
                     // Do some additional checks as a (imperfect) sanity check
                     // in case pos/dts are not "correct" across the ranges (we
                     // never actually check that).
-                    if (dp->dts != end->dts || dp->pos != end->pos ||
+                    if ((ds->global_correct_dts && dp->dts != end->dts) ||
+                        (ds->global_correct_pos && dp->pos != end->pos) ||
                         dp->pts != end->pts)
                     {
                         MP_WARN(in,
@@ -1951,10 +1964,15 @@ static void attempt_range_joining(struct demux_internal *in)
 
     update_seek_ranges(current);
 
-    // Move demuxing position to after the current range.
-    in->seeking = true;
-    in->seek_flags = SEEK_HR;
-    in->seek_pts = next->seek_end - 1.0;
+    // Move demuxing position to after the current range unless already at EOF.
+    if (current->is_eof) {
+        in->eof = true;
+    } else {
+        in->seeking = true;
+        in->seeking_for_resume = true;
+        in->seek_flags = SEEK_HR;
+        in->seek_pts = next->seek_end - 1.0;
+    }
 
     MP_VERBOSE(in, "ranges joined!\n");
 
@@ -2319,6 +2337,25 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
             in->demux_ts <= ds->force_read_until);
 }
 
+static bool interrupt_stream_read(void *ctx)
+{
+    return demux_read_interrupted(ctx);
+}
+
+static struct stream_read_interrupt set_stream_read_interrupt(
+    struct stream *stream, struct demuxer *demuxer)
+{
+    if (!stream)
+        return (struct stream_read_interrupt){0};
+
+    struct stream_read_interrupt previous = stream->read_interrupt;
+    stream->read_interrupt = (struct stream_read_interrupt){
+        .check = interrupt_stream_read,
+        .context = demuxer,
+    };
+    return previous;
+}
+
 // Returns true if there was "progress" (lock was released temporarily).
 static bool read_packet(struct demux_internal *in)
 {
@@ -2432,8 +2469,13 @@ static bool read_packet(struct demux_internal *in)
     struct demux_packet *pkt = NULL;
 
     bool eof = true;
-    if (demux->desc->read_packet && !demux_read_interrupted(demux))
+    if (demux->desc->read_packet && !demux_read_interrupted(demux)) {
+        struct stream *stream = demux->stream;
+        struct stream_read_interrupt previous = set_stream_read_interrupt(stream, demux);
         eof = !demux->desc->read_packet(demux, &pkt);
+        if (stream)
+            stream->read_interrupt = previous;
+    }
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
@@ -2606,6 +2648,7 @@ static void execute_seek(struct demux_internal *in)
     double pts = in->seek_pts;
     in->eof = false;
     in->seeking = false;
+    in->seeking_for_resume = false;
     in->seeking_in_progress = pts;
     in->demux_ts = MP_NOPTS_VALUE;
     in->low_level_seeks += 1;
@@ -2624,8 +2667,16 @@ static void execute_seek(struct demux_internal *in)
 
     MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
 
-    if (in->d_thread->desc->seek)
+    in->d_thread->seek_failed = false;
+    if (in->d_thread->desc->seek) {
+        struct stream *stream = in->d_thread->stream;
+        struct stream_read_interrupt previous = set_stream_read_interrupt(stream, in->d_thread);
         in->d_thread->desc->seek(in->d_thread, pts, flags);
+        if (stream)
+            stream->read_interrupt = previous;
+    }
+    if (in->d_thread->seek_failed && !demux_read_interrupted(in->d_thread))
+        MP_WARN(in, "Low-level seek to %f failed.\n", pts);
 
     MP_VERBOSE(in, "seek done\n");
 
@@ -2655,6 +2706,18 @@ static void update_opts(struct demuxer *demuxer)
         in->min_secs = MPMAX(in->min_secs, opts->min_secs_cache);
         if (seekable < 0)
             seekable = 1;
+    }
+    if (opts->low_memory) {
+        in->max_bytes = MPMIN(in->max_bytes, 16 * 1024 * 1024);
+        in->max_bytes_bw = MPMIN(in->max_bytes_bw, 4 * 1024 * 1024);
+        in->min_secs = MPMIN(in->min_secs, 15.0);
+    }
+    if (use_cache && !opts->low_memory &&
+        opts->hyst_secs == 0 && opts->hyst_bytes == 0 &&
+        in->max_bytes >= 32 * 1024 * 1024)
+    {
+        in->hyst_bytes = (in->max_bytes / 4) * 3;
+        in->hyst_secs = 15.0;
     }
     in->seekable_cache = seekable == 1;
     if (in->d_thread->no_cache_seeking)
@@ -3655,6 +3718,17 @@ static struct demuxer *open_given_type(struct mpv_global *global,
 
         update_opts(demuxer);
 
+        if (stream && stream_control(stream, STREAM_CTRL_GET_FASTHTTP_STATS,
+                                     &in->fasthttp_stats) == STREAM_OK)
+        {
+            in->has_fasthttp_stats = true;
+        }
+        if (stream && stream_control(stream, STREAM_CTRL_GET_ABR_VARIANTS,
+                                     &in->abr_variants) == STREAM_OK)
+        {
+            in->has_abr_variants = true;
+        }
+
         demux_update(demuxer, MP_NOPTS_VALUE);
 
         demuxer = sub ? sub : demuxer;
@@ -3835,16 +3909,18 @@ static void switch_current_range(struct demux_internal *in,
                 remove_head_packet(queue);
         }
 
-        // Exclude weird corner cases that break resuming.
-        for (int n = 0; n < in->num_streams; n++) {
-            struct demux_stream *ds = in->streams[n]->ds;
-            // This is needed to resume or join the range at all.
-            if (ds->selected && !(ds->global_correct_dts ||
-                                  ds->global_correct_pos))
-            {
-                MP_VERBOSE(in, "discarding unseekable range due to stream %d\n", n);
-                clear_cached_range(in, old);
-                break;
+        // Exclude weird corner cases that break resuming (keep valid cached ranges
+        // on unseekable/HLS/DASH streams that clear filepos).
+        if (in->d_thread->seekable) {
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *ds = in->streams[n]->ds;
+                if (ds->selected && !(ds->global_correct_dts ||
+                                      ds->global_correct_pos))
+                {
+                    MP_VERBOSE(in, "discarding unseekable range due to stream %d\n", n);
+                    clear_cached_range(in, old);
+                    break;
+                }
             }
         }
     }
@@ -3934,14 +4010,45 @@ static struct demux_packet *find_seek_target(struct demux_queue *queue,
 // Return a cache range for the given pts/flags, or NULL if none available.
 // must be called locked
 static struct demux_cached_range *find_cache_seek_range(struct demux_internal *in,
-                                                        double pts, int flags)
+                                                        double *pts, int *flags)
 {
-    // Note about queued low level seeks: in->seeking can be true here, and it
-    // might come from a previous resume seek to the current range. If we end
-    // up seeking into the current range (i.e. just changing time offset), the
-    // seek needs to continue. Otherwise, we override the queued seek anyway.
-    if ((flags & SEEK_FACTOR) || !in->seekable_cache)
+    if (!in->seekable_cache)
         return NULL;
+
+    double lookup_pts = *pts;
+    int lookup_flags = *flags;
+    if (lookup_flags & SEEK_FACTOR) {
+        if (in->duration > 0) {
+            if (in->ts_offset != 0) {
+                // ts_offset == -start_time when start-time rebasing is active;
+                // subtracting ts_offset converts 0..duration to raw cached PTS.
+                lookup_pts = lookup_pts * in->duration - in->ts_offset;
+            } else {
+                double st = in->d_thread->start_time != MP_NOPTS_VALUE
+                                ? in->d_thread->start_time
+                                : 0.0;
+                lookup_pts = st + lookup_pts * in->duration;
+            }
+            lookup_flags &= ~(unsigned)SEEK_FACTOR;
+        } else if (!in->d_thread->seekable) {
+            double min_s = MP_NOPTS_VALUE, max_e = MP_NOPTS_VALUE;
+            for (int n = 0; n < in->num_ranges; n++) {
+                struct demux_cached_range *r = in->ranges[n];
+                if (r->seek_start != MP_NOPTS_VALUE && r->seek_end != MP_NOPTS_VALUE) {
+                    min_s = MP_PTS_MIN(min_s, r->seek_start);
+                    max_e = MP_PTS_MAX(max_e, r->seek_end);
+                }
+            }
+            if (min_s != MP_NOPTS_VALUE && max_e != MP_NOPTS_VALUE && max_e > min_s) {
+                lookup_pts = min_s + lookup_pts * (max_e - min_s);
+                lookup_flags &= ~(unsigned)SEEK_FACTOR;
+            } else {
+                return NULL;
+            }
+        } else {
+            return NULL;
+        }
+    }
 
     struct demux_cached_range *res = NULL;
 
@@ -3951,11 +4058,13 @@ static struct demux_cached_range *find_cache_seek_range(struct demux_internal *i
             MP_VERBOSE(in, "cached range %d: %f <-> %f (bof=%d, eof=%d)\n",
                        n, r->seek_start, r->seek_end, r->is_bof, r->is_eof);
 
-            if ((pts >= r->seek_start || r->is_bof) &&
-                (pts <= r->seek_end || r->is_eof))
+            if ((lookup_pts >= r->seek_start || r->is_bof) &&
+                (lookup_pts <= r->seek_end || r->is_eof))
             {
                 MP_VERBOSE(in, "...using this range for in-cache seek.\n");
                 res = r;
+                *pts = lookup_pts;
+                *flags = lookup_flags;
                 break;
             }
         }
@@ -4034,21 +4143,28 @@ static void execute_cache_seek(struct demux_internal *in,
     if (in->current_range != range) {
         switch_current_range(in, range);
 
-        in->seeking = true;
-        in->seek_flags = SEEK_HR;
-        in->seek_pts = range->seek_end - 1.0;
+        if (range->is_eof) {
+            in->seeking = false;
+            in->seeking_for_resume = false;
+            in->eof = true;
+        } else {
+            in->seeking = true;
+            in->seeking_for_resume = true;
+            in->seek_flags = SEEK_HR;
+            in->seek_pts = range->seek_end - 1.0;
 
-        // When new packets are being appended, they could overlap with the old
-        // range due to demuxer seek imprecisions, or because the queue contains
-        // packets past the seek target but before the next seek target. Don't
-        // append them twice, instead skip them until new packets are found.
-        for (int n = 0; n < in->num_streams; n++) {
-            struct demux_stream *ds = in->streams[n]->ds;
+            // When new packets are being appended, they could overlap with the old
+            // range due to demuxer seek imprecisions, or because the queue contains
+            // packets past the seek target but before the next seek target. Don't
+            // append them twice, instead skip them until new packets are found.
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *ds = in->streams[n]->ds;
 
-            ds->refreshing = ds->selected;
+                ds->refreshing = ds->selected;
+            }
+
+            MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
         }
-
-        MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
     }
 }
 
@@ -4109,7 +4225,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
     flags &= ~(unsigned)SEEK_BLOCK;
 
     struct demux_cached_range *cache_target =
-        find_cache_seek_range(in, seek_pts, flags);
+        find_cache_seek_range(in, &seek_pts, &flags);
 
     if (!cache_target) {
         if (require_cache) {
@@ -4136,6 +4252,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
         switch_to_fresh_cache_range(in);
 
         in->seeking = true;
+        in->seeking_for_resume = false;
         in->seek_flags = flags;
         in->seek_pts = seek_pts;
     }
@@ -4538,15 +4655,29 @@ static void update_cache(struct demux_internal *in)
 
     int64_t stream_size = -1;
     struct mp_tags *stream_metadata = NULL;
+    struct stream_fasthttp_stats fh_stats = {0};
+    bool have_fh_stats = false;
+    struct stream_abr_variants abr_vars = {0};
+    bool have_abr_vars = false;
     if (stream) {
         if (do_update)
             stream_size = stream_get_size(stream);
         stream_control(stream, STREAM_CTRL_GET_METADATA, &stream_metadata);
+        if (stream_control(stream, STREAM_CTRL_GET_FASTHTTP_STATS, &fh_stats) == STREAM_OK)
+            have_fh_stats = true;
+        if (stream_control(stream, STREAM_CTRL_GET_ABR_VARIANTS, &abr_vars) == STREAM_OK)
+            have_abr_vars = true;
     }
 
     mp_mutex_lock(&in->lock);
 
     update_bytes_read(in);
+    in->has_fasthttp_stats = have_fh_stats;
+    if (have_fh_stats)
+        in->fasthttp_stats = fh_stats;
+    in->has_abr_variants = have_abr_vars;
+    if (have_abr_vars)
+        in->abr_variants = abr_vars;
 
     if (do_update)
         in->stream_size = stream_size;
@@ -4770,7 +4901,7 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
     // an arbitrary amount to round down.)
     double seek_pts = for_end ? pts - 0.001 : pts;
     int flags = 0;
-    struct demux_cached_range *r = find_cache_seek_range(in, seek_pts, flags);
+    struct demux_cached_range *r = find_cache_seek_range(in, &seek_pts, &flags);
     if (r) {
         if (!for_end)
             adjust_cache_seek_target(in, r, &pts, &flags);
@@ -4891,6 +5022,10 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
         .bytes_per_second = in->bytes_per_second,
         .byte_level_seeks = in->byte_level_seeks,
         .file_cache_bytes = in->cache ? demux_cache_get_size(in->cache) : -1,
+        .has_fasthttp_stats = in->has_fasthttp_stats,
+        .fasthttp_stats = in->fasthttp_stats,
+        .has_abr_variants = in->has_abr_variants,
+        .abr_variants = in->abr_variants,
     };
     bool any_packets = false;
     for (int n = 0; n < STREAM_TYPE_COUNT; n++) {
@@ -4940,7 +5075,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
     ots->end = MP_ADD_PTS(ots->end, in->ts_offset);
     if (ots->reader != MP_NOPTS_VALUE && ots->reader <= ots->end)
         ots->duration = ots->end - ots->reader;
-    if (in->seeking || !any_packets)
+    if ((in->seeking && !in->seeking_for_resume) || !any_packets)
         ots->duration = 0;
     for (int n = 0; n < MPMIN(in->num_ranges, MAX_SEEK_RANGES); n++) {
         struct demux_cached_range *range = in->ranges[n];
@@ -5062,5 +5197,183 @@ static bool get_demux_sub_opts(int index, const struct m_sub_options **sub)
     if (!demuxer_list[index])
         return false;
     *sub = demuxer_list[index]->options;
+    return true;
+}
+
+bool demux_set_abr_variant(struct demuxer *demuxer, int variant)
+{
+    if (!demuxer || !demuxer->in)
+        return false;
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+    bool ok = false;
+    struct stream *s = in->d_thread ? in->d_thread->stream : NULL;
+    if (s && stream_control(s, STREAM_CTRL_SET_ABR_VARIANT, &variant) == STREAM_OK) {
+        ok = true;
+        if (in->has_abr_variants)
+            in->abr_variants.current_variant = variant;
+        stream_control(s, STREAM_CTRL_GET_FASTHTTP_STATS, &in->fasthttp_stats);
+    }
+    mp_mutex_unlock(&in->lock);
+    return ok;
+}
+
+bool demux_update_stream_url(struct demuxer *demuxer, const char *new_url)
+{
+    if (!demuxer || !demuxer->in || !new_url || !new_url[0])
+        return false;
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+    bool ok = false;
+    struct stream *s = in->d_thread ? in->d_thread->stream : NULL;
+    if (s && stream_control(s, STREAM_CTRL_UPDATE_URL, (void *)new_url) == STREAM_OK) {
+        ok = true;
+        stream_control(s, STREAM_CTRL_GET_FASTHTTP_STATS, &in->fasthttp_stats);
+    }
+    mp_mutex_unlock(&in->lock);
+    return ok;
+}
+
+bool demux_copy_cached_keyframe(struct demuxer *demuxer,
+                                struct sh_stream *sh,
+                                double target_pts,
+                                struct AVPacket **out_avpkt,
+                                struct AVCodecParameters **out_codecpar,
+                                double *out_kf_pts)
+{
+    if (out_avpkt)
+        *out_avpkt = NULL;
+    if (out_codecpar)
+        *out_codecpar = NULL;
+    if (out_kf_pts)
+        *out_kf_pts = MP_NOPTS_VALUE;
+
+    if (!demuxer || !demuxer->in || !sh || !sh->ds || sh->type != STREAM_VIDEO ||
+        !sh->codec || !out_avpkt || !out_codecpar)
+        return false;
+
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+
+    if (sh->index < 0 || sh->index >= in->num_streams) {
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    double lookup_pts = target_pts - in->ts_offset;
+    struct demux_packet *found = NULL;
+
+    for (int n = in->num_ranges - 1; n >= 0; n--) {
+        struct demux_cached_range *r = in->ranges[n];
+        if (!r || sh->index >= r->num_streams)
+            continue;
+        struct demux_queue *queue = r->streams[sh->index];
+        if (!queue || !queue->head)
+            continue;
+
+        double r_start = r->seek_start;
+        double r_end = r->seek_end;
+        if (r_start == MP_NOPTS_VALUE && queue->head->pts != MP_NOPTS_VALUE)
+            r_start = queue->head->pts;
+        if (r_end == MP_NOPTS_VALUE && queue->tail && queue->tail->pts != MP_NOPTS_VALUE)
+            r_end = queue->tail->pts;
+
+        if (r_start != MP_NOPTS_VALUE && lookup_pts < r_start - 2.0)
+            continue;
+        if (r_end != MP_NOPTS_VALUE && lookup_pts > r_end + 2.0)
+            continue;
+
+        struct demux_packet *dp = find_seek_target(queue, lookup_pts, 0);
+        if (!dp || dp->is_wrapped_avframe)
+            continue;
+
+        double dp_ts = dp->pts != MP_NOPTS_VALUE ? dp->pts : lookup_pts;
+        if (fabs(dp_ts - lookup_pts) > 20.0)
+            continue;
+
+        found = dp;
+        break;
+    }
+
+    if (!found) {
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    struct demux_packet *cached_copy = NULL;
+    struct demux_packet *src_dp = found;
+    if (found->is_cached) {
+        mp_assert(in->cache);
+        cached_copy = demux_cache_read(in->cache, found->cached_data.pos);
+        if (!cached_copy || cached_copy->is_wrapped_avframe) {
+            talloc_free(cached_copy);
+            mp_mutex_unlock(&in->lock);
+            return false;
+        }
+        src_dp = cached_copy;
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) {
+        talloc_free(cached_copy);
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    int pkt_err = -1;
+    if (src_dp->avpacket) {
+        pkt_err = av_packet_ref(pkt, src_dp->avpacket);
+    } else if (src_dp->buffer && src_dp->len > 0) {
+        pkt_err = av_new_packet(pkt, (int)src_dp->len);
+        if (pkt_err >= 0)
+            memcpy(pkt->data, src_dp->buffer, src_dp->len);
+    }
+
+    double kf_ts = found->pts != MP_NOPTS_VALUE ? (found->pts + in->ts_offset) : target_pts;
+    talloc_free(cached_copy);
+
+    if (pkt_err < 0) {
+        av_packet_free(&pkt);
+        mp_mutex_unlock(&in->lock);
+        return false;
+    }
+
+    pkt->flags |= AV_PKT_FLAG_KEY;
+
+    AVCodecParameters *par = NULL;
+    if (sh->codec->lav_codecpar) {
+        par = avcodec_parameters_alloc();
+        if (par && avcodec_parameters_copy(par, sh->codec->lav_codecpar) < 0) {
+            avcodec_parameters_free(&par);
+        }
+    } else {
+        par = mp_codec_params_to_av(sh->codec);
+    }
+
+    if (par) {
+        if (par->width <= 0 && sh->codec->disp_w > 0)
+            par->width = sh->codec->disp_w;
+        if (par->height <= 0 && sh->codec->disp_h > 0)
+            par->height = sh->codec->disp_h;
+    }
+
+    mp_mutex_unlock(&in->lock);
+
+    if (!par || par->codec_id == AV_CODEC_ID_NONE) {
+        av_packet_free(&pkt);
+        avcodec_parameters_free(&par);
+        return false;
+    }
+
+    *out_avpkt = pkt;
+    *out_codecpar = par;
+    if (out_kf_pts)
+        *out_kf_pts = kf_ts;
     return true;
 }

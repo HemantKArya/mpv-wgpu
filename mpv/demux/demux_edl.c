@@ -25,6 +25,7 @@
 #include <math.h>
 
 #include "mpv_talloc.h"
+#include "mpv_parse.h"
 
 #include "codec_tags.h"
 #include "demux.h"
@@ -69,14 +70,11 @@ struct priv {
     bstr data;
 };
 
-// Static allocation out of laziness.
-#define NUM_MAX_PARAMS 20
-
 struct parse_ctx {
     struct mp_log *log;
     bool error;
-    bstr param_vals[NUM_MAX_PARAMS];
-    bstr param_names[NUM_MAX_PARAMS];
+    bstr *param_vals;
+    bstr *param_names;
     int num_params;
 };
 
@@ -176,52 +174,24 @@ static struct tl_root *parse_edl(bstr str, struct mp_log *log)
     struct tl_root *root = talloc_zero(NULL, struct tl_root);
     root->tags = talloc_zero(root, struct mp_tags);
     struct tl_parts *tl = add_part(root);
-    while (str.len) {
-        if (bstr_eatstart0(&str, "#")) {
-            bstr_split_tok(str, "\n", &(bstr){0}, &str);
-            continue;
-        }
-        if (bstr_eatstart0(&str, "\n") || bstr_eatstart0(&str, ";"))
-            continue;
-        bool is_header = bstr_eatstart0(&str, "!");
+    MpvEdlDoc *doc = mpv_parse_edl_create(str.start, str.len);
+    if (!doc)
+        goto error;
+
+    size_t rec_count = mpv_parse_edl_record_count(doc);
+    for (size_t ri = 0; ri < rec_count; ri++) {
+        bool is_header = mpv_parse_edl_record_is_header(doc, ri);
         struct parse_ctx ctx = { .log = log };
-        int nparam = 0;
-        while (1) {
-            bstr name, val;
-            // Check if it's of the form "name=..."
-            int next = bstrcspn(str, "=%,;\n");
-            if (next > 0 && next < str.len && str.start[next] == '=') {
-                name = bstr_splice(str, 0, next);
-                str = bstr_cut(str, next + 1);
-            } else if (is_header) {
-                const char *names[] = {"type"}; // implied name
-                name = bstr0(nparam < 1 ? names[nparam] : "-");
-            } else {
-                const char *names[] = {"file", "start", "length"}; // implied name
-                name = bstr0(nparam < 3 ? names[nparam] : "-");
-            }
-            if (bstr_eatstart0(&str, "%")) {
-                int len = bstrtoll(str, &str, 0);
-                if (!bstr_startswith0(str, "%") || (len > str.len - 1))
-                    goto error;
-                val = bstr_splice(str, 1, len + 1);
-                str = bstr_cut(str, len + 1);
-            } else {
-                next = bstrcspn(str, ",;\n");
-                val = bstr_splice(str, 0, next);
-                str = bstr_cut(str, next);
-            }
-            if (ctx.num_params >= NUM_MAX_PARAMS) {
-                mp_err(log, "Too many parameters, ignoring '%.*s'.\n",
-                       BSTR_P(name));
-            } else {
-                ctx.param_names[ctx.num_params] = name;
-                ctx.param_vals[ctx.num_params] = val;
-                ctx.num_params += 1;
-            }
-            nparam++;
-            if (!bstr_eatstart0(&str, ","))
-                break;
+        size_t np = mpv_parse_edl_record_param_count(doc, ri);
+        for (size_t pi = 0; pi < np; pi++) {
+            size_t nlen = 0, vlen = 0;
+            const char *nm = mpv_parse_edl_param_name(doc, ri, pi, &nlen);
+            const char *vl = mpv_parse_edl_param_val(doc, ri, pi, &vlen);
+            bstr bn = { (char *)nm, (int)nlen };
+            bstr bv = { (char *)vl, (int)vlen };
+            MP_TARRAY_APPEND(root, ctx.param_names, ctx.num_params, bn);
+            int c2 = ctx.num_params - 1;
+            MP_TARRAY_APPEND(root, ctx.param_vals, c2, bv);
         }
         if (is_header) {
             bstr f_type = get_param(&ctx, "type");
@@ -333,6 +303,7 @@ static struct tl_root *parse_edl(bstr str, struct mp_log *log)
                     BSTR_P(ctx.param_names[n]));
         }
     }
+    mpv_parse_edl_destroy(doc);
     mp_assert(root->num_pars);
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     if (root->num_pars > 3)
@@ -350,6 +321,7 @@ static struct tl_root *parse_edl(bstr str, struct mp_log *log)
     }
     return root;
 error:
+    mpv_parse_edl_destroy(doc);
     mp_err(log, "EDL parsing failed.\n");
     talloc_free(root);
     return NULL;

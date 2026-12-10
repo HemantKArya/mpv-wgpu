@@ -17,6 +17,7 @@ jobs:
   build:
     name: macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -37,8 +38,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install build dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install -q pkgconf meson ninja ffmpeg libass libplacebo vulkan-headers luajit mujs \
+          brew install -q pkgconf meson ninja ffmpeg libass vulkan-headers luajit mujs \
             little-cms2 jpeg-turbo uchardet libarchive libbluray libdvdnav rubberband zimg dylibbundler
 
       - name: Configure & compile mpv + libmpv
@@ -78,6 +82,12 @@ jobs:
             --bundle-libs-dir bundle-dylibs \
             --with-cli
           bash scripts/verify-archive.sh dist/libmpv-macos-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+          package="$(mktemp -d)"
+          tar -xzf dist/mpv-macos-${{ matrix.arch }}.tar.gz -C "$package"
+          test -L "$package/bin/mpv"
+          codesign --verify --deep "$package/mpv.app"
+          "$package/bin/mpv" --no-config --version
+          du -h dist/*.tar.gz >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4

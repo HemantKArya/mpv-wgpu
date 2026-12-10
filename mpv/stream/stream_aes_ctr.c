@@ -18,60 +18,23 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <libavutil/aes.h>
-#include <libavutil/intreadwrite.h>
-#include <libavutil/mem.h>
+#include "mpv_net.h"
 
 #include "common/common.h"
 #include "misc/bstr.h"
 #include "stream.h"
 
 #define BLOCKSIZE 16
-// Number of key stream blocks generated at once.
-#define MAX_BLOCKS 256
 
 struct priv {
     struct stream *inner;
-    struct AVAES *aes;
-    uint8_t iv[BLOCKSIZE];
+    MpvNetAesCtr *ctr;
 };
 
 static void priv_destructor(void *ptr)
 {
     struct priv *p = ptr;
-    av_free(p->aes);
-}
-
-// XOR the key stream onto data that starts at byte pos of the stream. The
-// counter block is the IV plus the index of the block, as a 128 bit big
-// endian number.
-static void apply_keystream(struct priv *p, uint64_t pos, uint8_t *data, int len)
-{
-    uint8_t keystream[MAX_BLOCKS * BLOCKSIZE];
-    uint64_t iv_high = AV_RB64(p->iv);
-    uint64_t iv_low = AV_RB64(p->iv + 8);
-    uint64_t index = pos / BLOCKSIZE;
-    int offset = pos % BLOCKSIZE;
-
-    while (len > 0) {
-        int n = MPMIN(len, (int)sizeof(keystream) - offset);
-        int blocks = MP_DIV_UP(offset + n, BLOCKSIZE);
-
-        for (int i = 0; i < blocks; i++) {
-            uint64_t low = iv_low + index + i;
-            AV_WB64(&keystream[i * BLOCKSIZE], iv_high + (low < iv_low));
-            AV_WB64(&keystream[i * BLOCKSIZE + 8], low);
-        }
-        av_aes_crypt(p->aes, keystream, keystream, blocks, NULL, 0);
-
-        for (int i = 0; i < n; i++)
-            data[i] ^= keystream[offset + i];
-
-        data += n;
-        len -= n;
-        index += blocks;
-        offset = 0;
-    }
+    mpv_net_aes_ctr_destroy(p->ctr);
 }
 
 static int fill_buffer(struct stream *s, void *buffer, int len)
@@ -79,8 +42,8 @@ static int fill_buffer(struct stream *s, void *buffer, int len)
     struct priv *p = s->priv;
     int64_t pos = stream_tell(p->inner);
     int r = stream_read_partial(p->inner, buffer, len);
-    if (r > 0)
-        apply_keystream(p, pos, buffer, r);
+    if (r > 0 && pos >= 0)
+        mpv_net_aes_ctr_apply(p->ctr, (uint64_t)pos, (uint8_t *)buffer, (size_t)r);
     return r;
 }
 
@@ -128,10 +91,9 @@ static int parse_url(struct stream *stream)
         return STREAM_ERROR;
     }
 
-    p->aes = av_aes_alloc();
-    if (!p->aes || av_aes_init(p->aes, key.start, key.len * 8, 0) < 0)
+    p->ctr = mpv_net_aes_ctr_create(key.start, (size_t)key.len, iv.start);
+    if (!p->ctr)
         return STREAM_ERROR;
-    memcpy(p->iv, iv.start, BLOCKSIZE);
 
     stream->path = bstrto0(stream, inner_url);
 

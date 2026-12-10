@@ -1727,7 +1727,7 @@ Video
     is added to the rotation metadata, which means the value ``0`` would rotate
     the video according to the rotation metadata.)
 
-    When using hardware decoding without copy-back, only 90° steps work, while
+    When using hardware decoding without copy-back, only 90Â° steps work, while
     software decoding and hardware decoding methods that copy the video back to
     system memory support all values between 0 and 359.
 
@@ -1800,7 +1800,7 @@ Video
     particular it does not enlarge the window, and the margins will cause the
     video to be downscaled by default. This may or may not change in the future.
 
-    The margins are applied after 90° video rotation, but before any other video
+    The margins are applied after 90Â° video rotation, but before any other video
     transformations.
 
     This option is disabled if ``--keepaspect=no`` is used.
@@ -2799,7 +2799,7 @@ Subtitles
     Default: ``all``
 
 ``--sub-ass-video-aspect-override=<no|ratio>``
-    Allows passing any arbitrary aspect ratio to libass instead of the video’s
+    Allows passing any arbitrary aspect ratio to libass instead of the videoâ€™s
     actual aspect ratio. Zero aspect ratio is identical to ``no``.
 
     This has no effect if ``sub-ass-use-video-data`` is set to ``none``.
@@ -2871,8 +2871,8 @@ Subtitles
     when the video was transcoded, while attempting to keep the old subtitles.
 
 ``--image-subs-hdr-peak=<sdr|video|video-static|video-dynamic|10-10000>``
-    Controls the image subtitle diffuse white level in cd/m² (nits) for HDR
-    videos (default: 1000). ``sdr`` is 203 cd/m² for standard SDR white,
+    Controls the image subtitle diffuse white level in cd/mÂ² (nits) for HDR
+    videos (default: 1000). ``sdr`` is 203 cd/mÂ² for standard SDR white,
     ``video`` uses all video metadata including peak detection,
     ``video-dynamic`` uses only per-scene video metadata,
     ``video-static`` uses only static video metadata, (``--vo=gpu-next`` only)
@@ -2881,10 +2881,10 @@ Subtitles
     ``--blend-subtitles=<yes|video>``.
 
 ``--sub-hdr-peak=<auto|sdr|10-10000>``
-    Controls the text subtitle and OSD diffuse white level in cd/m² (nits)
+    Controls the text subtitle and OSD diffuse white level in cd/mÂ² (nits)
     for HDR output (default: auto). In ``auto`` mode, subtitles and OSD follow
     the reference white (see ``--hdr-reference-white``), matching the diffuse
-    white level used for SDR content. ``sdr`` forces 203 cd/m² for standard SDR
+    white level used for SDR content. ``sdr`` forces 203 cd/mÂ² for standard SDR
     white. (``--vo=gpu-next`` only)
 
     This also affects text subtitle brightness in HDR tone mapping with
@@ -3282,7 +3282,7 @@ Subtitles
     removed. Note that parenthesis pairs (normal and full width) are treated as
     a special case and require ``--sub-fitler-sdh-harder`` to be removed.
 
-    Default: ``(),[],（）``
+    Default: ``(),[],ï¼ˆï¼‰``
 
 ``--sub-filter-regex-...=...``
     Set a list of regular expressions to match on text subtitles, and remove any
@@ -3319,6 +3319,11 @@ Subtitles
     Same as ``--sub-filter-regex`` but with JavaScript regular expressions.
     Shares/affected-by all ``--sub-filter-regex-*`` control options (see below),
     and also experimental. Requires only JavaScript support.
+
+``--sub-filter-rust-regex-append=<regex>``
+    Add a pattern to the linear-time Rust subtitle filter. This filter uses
+    Rust regex syntax, which excludes backreferences and lookaround. On Unix,
+    the existing ``--sub-filter-regex`` option continues to use POSIX syntax.
 
 ``--sub-filter-regex-plain=<yes|no>``
     Whether to first convert the ASS "Text" field to plain-text (default: no).
@@ -4675,6 +4680,13 @@ Input
 
     See `JSON IPC`_ for details.
 
+``--input-ipc-async=<yes|no>``
+    On Unix, use the Rust event loop for clients connecting to the listening
+    socket set by ``--input-ipc-server`` (default: no). It caps command lines
+    at 1 MiB and disconnects clients that fill their outbound message queue.
+    Inherited descriptors and anonymous script clients keep their native IPC
+    transport.
+
 ``--input-ipc-client=fd://<N>``
     Connect a single IPC client to the given FD. This is somewhat similar to
     ``--input-ipc-server``, except no socket is created, and instead the passed
@@ -5810,12 +5822,36 @@ Network
             Field2: value2
             Connection: close
 
-``--http-proxy=<proxy>``
-    URL of the HTTP/HTTPS proxy. If this is set, the ``http_proxy`` environment
-    is ignored. The ``no_proxy`` environment variable is still respected. This
-    option is silently ignored if it does not start with ``http://``. Proxies
-    are not used for https URLs. Setting this option does not try to make the
-    ytdl script use the proxy.
+``--http-proxy=<proxy>`` (aliases: ``--proxy``, ``--socks-proxy``)
+    URL of the HTTP/HTTPS or SOCKS proxy (``http://``, ``https://``,
+    ``socks4://``, ``socks4a://``, ``socks5://``, ``socks5h://``). Supports
+    ``user:pass@host:port`` authentication. Use ``socks5h://`` to resolve DNS
+    remotely through the proxy (refusing direct fallback on SOCKS errors). Use
+    ``none`` or ``direct`` to bypass environment proxy variables.
+
+``--no-proxy=<list>``
+    Comma-separated list of hostnames, domain suffixes, or CIDR ranges that
+    bypass the configured proxy (or ``""`` to disable ``NO_PROXY`` environment
+    inheritance).
+
+``--http-proxy-http1=<yes|no>``
+    Force HTTP/1.1 when tunneling through a proxy (default: no; automatic
+    HTTP/1.1 fallback also engages if a proxy rejects HTTP/2).
+
+``--seek-preview=<no|auto|local|cached|storyboard>``
+    Enable built-in zero-subprocess seekbar thumbnail previews (default: auto).
+
+``--seek-preview-size=<64..640>``
+    Maximum width/height in pixels for seekbar thumbnail previews (default: 240).
+
+``--seek-preview-cache=<8..512>``
+    Number of decoded BGRA preview tiles kept in the in-memory LRU cache
+    (default: 128).
+
+``--seek-preview-network=<no|auto|cached>``
+    Controls network preview fetches: ``auto`` allows storyboards and sparse
+    HTTP range previews when playback buffer is healthy, ``cached`` uses only
+    buffered demux packets, and ``no`` disables network previews (default: auto).
 
 ``--tls-ca-file=<filename>``
     Certificate authority database file for use with TLS. (Silently fails with
@@ -6956,28 +6992,28 @@ them.
         chroma offset to the reference plane in y direction.
 
     ``min_luma``
-        Minimum luminance value (in cd/m²).
+        Minimum luminance value (in cd/mÂ²).
 
     ``max_luma``
-        Maximum luminance value (in cd/m²).
+        Maximum luminance value (in cd/mÂ²).
 
     ``max_cll``
-        Maximum Content Light Level (in cd/m²).
+        Maximum Content Light Level (in cd/mÂ²).
 
     ``max_fall``
-        Maximum Frame Average Light Level (in cd/m²).
+        Maximum Frame Average Light Level (in cd/mÂ²).
 
     ``scene_max_r``
-        Maximum scene light level of the red channel (in cd/m²).
+        Maximum scene light level of the red channel (in cd/mÂ²).
 
     ``scene_max_g``
-        Maximum scene light level of the green channel (in cd/m²).
+        Maximum scene light level of the green channel (in cd/mÂ²).
 
     ``scene_max_b``
-        Maximum scene light level of the blue channel (in cd/m²).
+        Maximum scene light level of the blue channel (in cd/mÂ²).
 
     ``scene_avg``
-        Average scene light level (in cd/m²).
+        Average scene light level (in cd/mÂ²).
 
     ``max_pq_y``
         Maximum PQ luminance (in PQ, 0-1).
@@ -7704,13 +7740,13 @@ them.
 
 ``--hdr-reference-white=<auto|10-10000>``
     Specifies the assumed peak brightness of the mastering display for SDR
-    content, in cd/m² (nits). This is used as HDR diffuse white level for SDR
+    content, in cd/mÂ² (nits). This is used as HDR diffuse white level for SDR
     content. Essentially this is the SDR brightness in HDR container.
     (Only for ``--vo=gpu-next``)
 
     In ``auto`` mode (default), the reference white luminance is queried from
     the system. This is currently only supported on Windows. If the system does
-    not provide a value, 203 cd/m² is assumed.
+    not provide a value, 203 cd/mÂ² is assumed.
 
     .. note::
 
@@ -7772,7 +7808,7 @@ them.
         perfect color accuracy for in-range values at the cost of completely
         distorting out-of-range values. Not generally recommended.
     mobius
-        Generalization of Reinhard to a Möbius transform with linear section.
+        Generalization of Reinhard to a MÃ¶bius transform with linear section.
         Smoothly maps out-of-range values while retaining contrast and colors
         for in-range material as much as possible. Use this when you care about
         color accuracy more than detail preservation. This is somewhere in

@@ -7,8 +7,9 @@ use crate::server::{IpcCallbacks, IpcServer};
 #[repr(C)]
 pub struct MpvIpcCallbacks {
     pub user_data: *mut c_void,
-    pub on_connect:
-        Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char, *mut c_void) -> *mut c_void>,
+    pub on_connect: Option<
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char, *mut c_void) -> *mut c_void,
+    >,
     pub on_line: Option<unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_char>,
     pub poll_event: Option<unsafe extern "C" fn(*mut c_void, *mut bool) -> *mut c_char>,
     pub on_disconnect: Option<unsafe extern "C" fn(*mut c_void, bool)>,
@@ -77,7 +78,10 @@ pub unsafe extern "C" fn mpv_ipc_server_attach_fd(
         CStr::from_ptr(client_name).to_string_lossy().into_owned()
     };
     match catch_unwind(AssertUnwindSafe(|| {
-        (&*srv).inner.attach_fd(fd, &name, attach_ctx as usize).is_ok()
+        (&*srv)
+            .inner
+            .attach_fd(fd, &name, attach_ctx as usize)
+            .is_ok()
     })) {
         Ok(ok) => ok,
         Err(_) => false,
@@ -85,9 +89,16 @@ pub unsafe extern "C" fn mpv_ipc_server_attach_fd(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mpv_ipc_notify_client(srv: *const MpvIpcServer, client_id: u64) {
-    if !srv.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| (&*srv).inner.notify_client(client_id)));
+pub unsafe extern "C" fn mpv_ipc_notify_client(waker: *const c_void) {
+    if let Some(waker) = waker.cast::<tokio::sync::Notify>().as_ref() {
+        waker.notify_one();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_ipc_server_stop(srv: *mut MpvIpcServer) {
+    if let Some(srv) = srv.as_ref() {
+        srv.inner.stop();
     }
 }
 

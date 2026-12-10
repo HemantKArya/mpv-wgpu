@@ -24,12 +24,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-meson compile -C "$BUILD_DIR" macos-bundle || true
-
 strip -x "$BUILD_DIR/mpv" "$BUILD_DIR/libmpv.2.dylib" || true
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir "$OUT_DIR"
 
 # Bundle dylibs using @loader_path so bundled dylibs resolve peers cleanly
 # whether loaded via libmpv.2.dylib (../lib/*.dylib) or mpv's ../lib/.
@@ -53,13 +50,6 @@ install_name_tool -id '@rpath/libmpv.2.dylib' "$BUILD_DIR/libmpv.2.dylib"
 rm -f "$OUT_DIR"/libmpv*.dylib
 strip -x "$OUT_DIR"/*.dylib || true
 
-# Sync bundled CLI and dylibs into mpv.app bundle if generated.
-if [ -d "$BUILD_DIR/mpv.app" ]; then
-  mkdir -p "$BUILD_DIR/mpv.app/Contents/MacOS" "$BUILD_DIR/mpv.app/Contents/lib"
-  cp -p "$BUILD_DIR/mpv" "$BUILD_DIR/mpv.app/Contents/MacOS/mpv"
-  cp -a "$OUT_DIR"/*.dylib "$BUILD_DIR/mpv.app/Contents/lib/" 2>/dev/null || true
-fi
-
 # Re-sign modified Mach-O binaries (required on Apple Silicon after install_name_tool).
 codesign --force --sign - "$BUILD_DIR/libmpv.2.dylib"
 [ -f "$BUILD_DIR/mpv" ] && codesign --force --sign - "$BUILD_DIR/mpv"
@@ -67,8 +57,13 @@ for dylib in "$OUT_DIR"/*.dylib; do
   [ -f "$dylib" ] || continue
   codesign --force --sign - "$dylib"
 done
-if [ -d "$BUILD_DIR/mpv.app" ]; then
-  codesign --force --deep --sign - "$BUILD_DIR/mpv.app"
+if [ -f "$BUILD_DIR/mpv" ]; then
+  mpv_source="$(cd "$(dirname "$0")/../mpv" && pwd)"
+  python3 "$mpv_source/TOOLS/osxbundle.py" --skip-deps "$BUILD_DIR/mpv" "$mpv_source"
+  mkdir -p "$BUILD_DIR/mpv.app/Contents/lib"
+  cp -a "$OUT_DIR"/*.dylib "$BUILD_DIR/mpv.app/Contents/lib/"
+  codesign --force --sign - "$BUILD_DIR/mpv.app"
+  codesign --verify --deep "$BUILD_DIR/mpv.app"
 fi
 
 # Verify zero Homebrew / Cellar paths remain.

@@ -383,6 +383,8 @@ typedef struct MPOpts {
     struct cdda_opts *stream_cdda_opts;
     struct dvb_opts *stream_dvb_opts;
     struct mp_network_opts *network_opts;
+    struct fast_http_opts *fast_http_opts;
+    struct seek_preview_opts *seek_preview_opts;
     struct stream_lavf_opts *stream_lavf_opts;
 
     struct demux_rawaudio_opts *demux_rawaudio;
@@ -414,6 +416,7 @@ typedef struct MPOpts {
 
     char *ipc_path;
     char *ipc_client;
+    bool ipc_async;
 
     struct mp_resample_opts *resample_opts;
 

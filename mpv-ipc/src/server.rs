@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -16,7 +16,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::sync::mpsc;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
+#[cfg(unix)]
+use tokio::sync::Notify;
+use tokio_util::task::TaskTracker;
 
 #[cfg(unix)]
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -26,7 +29,8 @@ const OUTBOUND_QUEUE_CAP: usize = 256;
 #[derive(Copy, Clone)]
 pub struct IpcCallbacks {
     pub user_data: usize,
-    pub on_connect: unsafe extern "C" fn(*mut c_void, u64, *const c_char, *mut c_void) -> *mut c_void,
+    pub on_connect:
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char, *mut c_void) -> *mut c_void,
     pub on_line: unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_char,
     pub poll_event: unsafe extern "C" fn(*mut c_void, *mut bool) -> *mut c_char,
     pub on_disconnect: unsafe extern "C" fn(*mut c_void, bool),
@@ -40,7 +44,7 @@ unsafe impl Sync for IpcCallbacks {}
 struct SharedState {
     cbs: IpcCallbacks,
     next_client_id: AtomicU64,
-    notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
+    tasks: TaskTracker,
     cleanup_socket: Mutex<Option<PathBuf>>,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
@@ -64,7 +68,7 @@ impl IpcServer {
         let shared = Arc::new(SharedState {
             cbs,
             next_client_id: AtomicU64::new(1),
-            notifiers: Mutex::new(HashMap::new()),
+            tasks: TaskTracker::new(),
             cleanup_socket: Mutex::new(None),
             rt: Mutex::new(Some(rt)),
         });
@@ -79,8 +83,7 @@ impl IpcServer {
                 let handle = guard.as_ref().unwrap().handle().clone();
                 drop(guard);
 
-                handle.spawn(async move {
-                    let _enter_handle = tokio::runtime::Handle::current();
+                shared.tasks.spawn_on(async move {
                     loop {
                         tokio::select! {
                             _ = rx.changed() => {
@@ -103,7 +106,7 @@ impl IpcServer {
                             }
                         }
                     }
-                });
+                }, &handle);
             }
         }
 
@@ -112,7 +115,9 @@ impl IpcServer {
             let _ = shutdown_rx;
             if let Some(raw_path) = listen_path {
                 if !raw_path.is_empty() {
-                    return Err("Unix domain IPC server is only supported on Unix platforms".to_string());
+                    return Err(
+                        "Unix domain IPC server is only supported on Unix platforms".to_string()
+                    );
                 }
             }
         }
@@ -156,39 +161,30 @@ impl IpcServer {
         }
     }
 
-    pub fn notify_client(&self, client_id: u64) {
-        if let Some(n) = self.shared.notifiers.lock().unwrap().get(&client_id).cloned() {
-            n.notify_one();
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(path) = self.shared.cleanup_socket.lock().unwrap().take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        let notifiers: Vec<Arc<Notify>> = self
-            .shared
-            .notifiers
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        for n in notifiers {
-            n.notify_one();
-        }
-        if let Some(path) = self.shared.cleanup_socket.lock().unwrap().take() {
-            let _ = std::fs::remove_file(path);
-        }
-        let rt_opt = self.shared.rt.lock().unwrap().take();
-        if let Some(rt) = rt_opt {
-            rt.shutdown_timeout(Duration::from_millis(400));
+        self.stop();
+        let rt = self.shared.rt.lock().unwrap().take();
+        if let Some(rt) = rt {
+            self.shared.tasks.close();
+            rt.block_on(self.shared.tasks.wait());
         }
     }
 }
 
 #[cfg(unix)]
-fn bind_unix_listener(path: &str, shared: &Arc<SharedState>) -> Result<tokio::net::UnixListener, String> {
+fn bind_unix_listener(
+    path: &str,
+    shared: &Arc<SharedState>,
+) -> Result<tokio::net::UnixListener, String> {
     #[cfg(target_os = "linux")]
     if let Some(abs_name) = path.strip_prefix('@') {
         use std::os::linux::net::SocketAddrExt;
@@ -225,7 +221,10 @@ fn bind_unix_listener(path: &str, shared: &Arc<SharedState>) -> Result<tokio::ne
 }
 
 #[cfg(unix)]
-unsafe fn take_cstr(ptr: *mut c_char, free_fn: unsafe extern "C" fn(*mut c_char)) -> Option<Vec<u8>> {
+unsafe fn take_cstr(
+    ptr: *mut c_char,
+    free_fn: unsafe extern "C" fn(*mut c_char),
+) -> Option<Vec<u8>> {
     if ptr.is_null() {
         return None;
     }
@@ -244,15 +243,14 @@ fn spawn_client_task(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let notify = Arc::new(Notify::new());
-    shared.notifiers.lock().unwrap().insert(client_id, notify.clone());
-
-    tokio::spawn(async move {
+    shared.clone().tasks.spawn(async move {
         let c_name = CString::new(client_name.as_str()).unwrap_or_else(|_| CString::new("ipc").unwrap());
         let shared_c = shared.clone();
+        let connect_notify = notify.clone();
         let client_ctx_res = tokio::task::spawn_blocking(move || unsafe {
             (shared_c.cbs.on_connect)(
                 shared_c.cbs.user_data as *mut c_void,
-                client_id,
+                Arc::as_ptr(&connect_notify).cast(),
                 c_name.as_ptr(),
                 attach_ctx as *mut c_void,
             ) as usize
@@ -260,18 +258,16 @@ fn spawn_client_task(
         .await;
 
         let Ok(client_ctx_addr) = client_ctx_res else {
-            shared.notifiers.lock().unwrap().remove(&client_id);
             return;
         };
         if client_ctx_addr == 0 {
-            shared.notifiers.lock().unwrap().remove(&client_id);
             return;
         }
 
         let (read_half, mut write_half) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_CAP);
 
-        let writer_handle = tokio::spawn(async move {
+        let mut writer_handle = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 if write_half.write_all(&msg).await.is_err() {
                     break;
@@ -292,6 +288,7 @@ fn spawn_client_task(
                 break;
             }
 
+            let remaining = MAX_LINE_BYTES + 1 - line_buf.len();
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -304,7 +301,7 @@ fn spawn_client_task(
                     let ev_res = tokio::task::spawn_blocking(move || {
                         let mut msgs = Vec::new();
                         let mut hit_shutdown = false;
-                        loop {
+                        for _ in 0..OUTBOUND_QUEUE_CAP {
                             let mut stop = false;
                             let ptr = unsafe {
                                 (sc.cbs.poll_event)(client_ctx_addr as *mut c_void, &mut stop)
@@ -328,6 +325,7 @@ fn spawn_client_task(
                     match ev_res {
                         Ok((msgs, hit_shutdown)) => {
                             let mut queue_full = false;
+                            let batch_full = msgs.len() == OUTBOUND_QUEUE_CAP;
                             for m in msgs {
                                 if out_tx.try_send(m).is_err() {
                                     queue_full = true;
@@ -337,14 +335,18 @@ fn spawn_client_task(
                             if hit_shutdown || queue_full {
                                 break;
                             }
+                            if batch_full {
+                                notify.notify_one();
+                            }
                         }
                         Err(_) => break,
                     }
                 }
-                read_res = reader.read_until(b'\n', &mut line_buf) => {
+                read_res = tokio::io::AsyncReadExt::take(&mut reader, remaining as u64)
+                    .read_until(b'\n', &mut line_buf) => {
                     match read_res {
                         Ok(0) => break, // EOF
-                        Ok(n) => {
+                        Ok(_) => {
                             if line_buf.len() > MAX_LINE_BYTES {
                                 log::warn!("IPC client {client_id} exceeded max line limit ({MAX_LINE_BYTES} bytes)");
                                 break;
@@ -380,8 +382,10 @@ fn spawn_client_task(
         }
 
         drop(out_tx);
-        let _ = writer_handle.await;
-        shared.notifiers.lock().unwrap().remove(&client_id);
+        if tokio::time::timeout(Duration::from_millis(100), &mut writer_handle).await.is_err() {
+            writer_handle.abort();
+            let _ = writer_handle.await;
+        }
         let sc = shared.clone();
         let _ = tokio::task::spawn_blocking(move || unsafe {
             (sc.cbs.on_disconnect)(client_ctx_addr as *mut c_void, server_shutting_down);
@@ -398,11 +402,15 @@ mod tests {
 
     extern "C" fn test_connect(
         ud: *mut c_void,
-        _cid: u64,
+        _notify: *const c_void,
         _name: *const c_char,
         ctx: *mut c_void,
     ) -> *mut c_void {
-        if ctx.is_null() { ud } else { ctx }
+        if ctx.is_null() {
+            ud
+        } else {
+            ctx
+        }
     }
 
     unsafe extern "C" fn test_line(
@@ -413,8 +421,10 @@ mod tests {
         let cnt = &*(cctx as *const AtomicUsize);
         cnt.fetch_add(1, Ordering::Relaxed);
         let s = std::slice::from_raw_parts(line as *const u8, len);
-        let reply = format!(r#"{{"echo":{:?},"error":"success"}}"#, String::from_utf8_lossy(s).trim())
-            + "\n";
+        let reply = format!(
+            r#"{{"echo":{:?},"error":"success"}}"#,
+            String::from_utf8_lossy(s).trim()
+        ) + "\n";
         CString::new(reply).unwrap().into_raw()
     }
 
@@ -432,7 +442,8 @@ mod tests {
 
     #[test]
     fn concurrent_10_clients_echo_and_shutdown() {
-        let sock_path = std::env::temp_dir().join(format!("mpv_ipc_unit_{}.sock", std::process::id()));
+        let sock_path =
+            std::env::temp_dir().join(format!("mpv_ipc_unit_{}.sock", std::process::id()));
         let count = Box::new(AtomicUsize::new(0));
         let count_ptr = Box::into_raw(count);
 
@@ -461,7 +472,10 @@ mod tests {
                 let mut br = StdBufReader::new(stream);
                 let mut resp = String::new();
                 br.read_line(&mut resp).unwrap();
-                assert!(resp.contains("\"error\":\"success\""), "client {i} got: {resp}");
+                assert!(
+                    resp.contains("\"error\":\"success\""),
+                    "client {i} got: {resp}"
+                );
             }));
         }
         for t in threads {
@@ -477,7 +491,9 @@ mod tests {
         use std::os::unix::io::IntoRawFd;
         srv2.attach_fd(srv_end.into_raw_fd(), "pair-0", count_ptr as usize)
             .unwrap();
-        cli_end.write_all(b"{\"command\":[\"get_version\"]}\n").unwrap();
+        cli_end
+            .write_all(b"{\"command\":[\"get_version\"]}\n")
+            .unwrap();
         let mut br = StdBufReader::new(cli_end);
         let mut line = String::new();
         br.read_line(&mut line).unwrap();

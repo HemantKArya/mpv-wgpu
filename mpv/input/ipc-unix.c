@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include "mpv_ipc.h"
 #include "osdep/io.h"
 #include "osdep/threads.h"
 
@@ -42,6 +43,14 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+struct async_ipc {
+    mp_mutex connect_lock;
+    struct mp_client_api *clients;
+    MpvIpcServer *server;
+    mp_thread cleanup_thread;
+    bool cleaning_up;
+};
+
 struct mp_ipc_ctx {
     struct mp_log *log;
     struct mp_client_api *client_api;
@@ -49,6 +58,7 @@ struct mp_ipc_ctx {
 
     mp_thread thread;
     int death_pipe[2];
+    struct async_ipc *async;
 };
 
 struct client_arg {
@@ -62,6 +72,104 @@ struct client_arg {
 
     bool writable;
 };
+
+static void async_wakeup(void *waker)
+{
+    mpv_ipc_notify_client(waker);
+}
+
+static void *async_connect(void *data, const void *waker, const char *name,
+                           void *attach_ctx)
+{
+    struct async_ipc *ipc = data;
+    mp_mutex_lock(&ipc->connect_lock);
+    struct mpv_handle *client = ipc->clients ? mp_new_weak_client(ipc->clients, name) : NULL;
+    mp_mutex_unlock(&ipc->connect_lock);
+    if (client)
+        mpv_set_wakeup_callback(client, async_wakeup, (void *)waker);
+    return client;
+}
+
+static char *async_command(void *client, const char *line, size_t size)
+{
+    bstr input = {talloc_memdup(NULL, line, size), size};
+    char *reply = mp_ipc_consume_next_command(client, NULL, &input);
+    talloc_free(input.start);
+    return reply;
+}
+
+static char *async_event(void *client, bool *shutdown)
+{
+    mpv_event *event = mpv_wait_event(client, 0);
+    *shutdown = event->event_id == MPV_EVENT_SHUTDOWN;
+    return *shutdown || event->event_id == MPV_EVENT_NONE
+        ? NULL : mp_json_encode_event(event);
+}
+
+static void async_disconnect(void *client, bool shutting_down)
+{
+    mpv_set_wakeup_callback(client, NULL, NULL);
+    mpv_destroy(client);
+}
+
+static void async_free_string(char *string)
+{
+    talloc_free(string);
+}
+
+static MP_THREAD_VOID async_cleanup(void *data)
+{
+    struct async_ipc *ipc = data;
+    mpv_ipc_server_destroy(ipc->server);
+    MP_THREAD_RETURN();
+}
+
+static void async_free(void *data)
+{
+    struct async_ipc *ipc = data;
+    if (ipc->cleaning_up) {
+        mp_thread_join(ipc->cleanup_thread);
+    } else {
+        mpv_ipc_server_destroy(ipc->server);
+    }
+    mp_mutex_destroy(&ipc->connect_lock);
+}
+
+static struct async_ipc *async_start(struct mpv_global *global,
+                                    struct mp_client_api *clients,
+                                    const char *path)
+{
+    struct async_ipc *ipc = talloc_zero(global, struct async_ipc);
+    mp_mutex_init(&ipc->connect_lock);
+    ipc->clients = clients;
+    MpvIpcCallbacks callbacks = {
+        .user_data = ipc,
+        .on_connect = async_connect,
+        .on_line = async_command,
+        .poll_event = async_event,
+        .on_disconnect = async_disconnect,
+        .free_str = async_free_string,
+    };
+    talloc_set_destructor(ipc, async_free);
+    ipc->server = mpv_ipc_server_create(path, &callbacks);
+    if (!ipc->server) {
+        talloc_free(ipc);
+        return NULL;
+    }
+    return ipc;
+}
+
+static void async_stop(struct async_ipc *ipc)
+{
+    // A command on this socket can trigger reconfiguration. Stop accepting
+    // immediately, but let outstanding commands return before joining.
+    mp_mutex_lock(&ipc->connect_lock);
+    ipc->clients = NULL;
+    mp_mutex_unlock(&ipc->connect_lock);
+    mpv_ipc_server_stop(ipc->server);
+    ipc->cleaning_up = !mp_thread_create(&ipc->cleanup_thread, async_cleanup, ipc);
+    // The parent core joins the cleanup before libmpv can be unloaded.
+}
 
 static int ipc_write_str(struct client_arg *client, const char *buf)
 {
@@ -432,10 +540,18 @@ struct mp_ipc_ctx *mp_init_ipc(struct mp_client_api *client_api,
         }
     }
 
+    bool use_async = opts->ipc_async;
     talloc_free(opts);
 
     if (!arg->path || !arg->path[0])
         goto out;
+
+    if (use_async) {
+        arg->async = async_start(global, client_api, arg->path);
+        if (arg->async)
+            return arg;
+        MP_WARN(arg, "Could not start async IPC on '%s'; using native IPC.\n", arg->path);
+    }
 
     if (mp_make_wakeup_pipe(arg->death_pipe) < 0)
         goto out;
@@ -458,6 +574,12 @@ void mp_uninit_ipc(struct mp_ipc_ctx *arg)
 {
     if (!arg)
         return;
+
+    if (arg->async) {
+        async_stop(arg->async);
+        talloc_free(arg);
+        return;
+    }
 
     (void)write(arg->death_pipe[1], &(char){0}, 1);
     mp_thread_join(arg->thread);

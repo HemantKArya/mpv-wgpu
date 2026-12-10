@@ -80,6 +80,7 @@ const struct m_sub_options mp_sub_filter_opts = {
         {"regex-enable", OPT_BOOL(rf_enable)},
         {"regex-plain", OPT_BOOL(rf_plain)},
         {"regex", OPT_STRINGLIST(rf_items)},
+        {"rust-regex", OPT_STRINGLIST(rust_rf_items)},
         {"jsre", OPT_STRINGLIST(jsre_items)},
         {"regex-warn", OPT_BOOL(rf_warn)},
         {0}
@@ -104,7 +105,10 @@ static const struct sd_filter_functions *const filters[] = {
     // Note: list order defines filter order.
     &sd_filter_sdh,
 #if HAVE_POSIX
+#if HAVE_POSIX
     &sd_filter_regex,
+#endif
+    &sd_filter_rust_regex,
 #endif
 #if HAVE_JAVASCRIPT
     &sd_filter_jsre,

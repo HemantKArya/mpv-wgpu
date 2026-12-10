@@ -26,6 +26,7 @@
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
+#include "seek_preview.h"
 
 #include "audio/out/ao.h"
 #include "common/common.h"
@@ -327,8 +328,22 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
         break;
     case MPSEEK_FACTOR: ;
         double len = get_time_length(mpctx);
-        if (len >= 0)
+        if (len >= 0) {
             seek_pts = seek.amount * len;
+        } else {
+            struct demux_reader_state rs;
+            demux_get_reader_state(mpctx->demuxer, &rs);
+            if (rs.num_seek_ranges > 0) {
+                double c_start = rs.seek_ranges[0].start;
+                double c_end = rs.seek_ranges[0].end;
+                for (int n = 1; n < rs.num_seek_ranges; n++) {
+                    c_start = MPMIN(c_start, rs.seek_ranges[n].start);
+                    c_end = MPMAX(c_end, rs.seek_ranges[n].end);
+                }
+                if (c_end > c_start)
+                    seek_pts = c_start + seek.amount * (c_end - c_start);
+            }
+        }
         break;
     default: MP_ASSERT_UNREACHABLE();
     }
@@ -599,6 +614,20 @@ double get_current_pos_ratio(struct MPContext *mpctx, bool use_range)
         if (size > 0 && demuxer->filepos >= 0)
             ret = MPCLAMP(demuxer->filepos / (double)size, 0, 1);
     }
+    if (ret < 0 && pos != MP_NOPTS_VALUE) {
+        struct demux_reader_state rs;
+        demux_get_reader_state(demuxer, &rs);
+        if (rs.num_seek_ranges > 0) {
+            double c_start = rs.seek_ranges[0].start;
+            double c_end = rs.seek_ranges[0].end;
+            for (int n = 1; n < rs.num_seek_ranges; n++) {
+                c_start = MPMIN(c_start, rs.seek_ranges[n].start);
+                c_end = MPMAX(c_end, rs.seek_ranges[n].end);
+            }
+            if (c_end > c_start)
+                ret = MPCLAMP((pos - c_start) / (c_end - c_start), 0, 1);
+        }
+    }
     if (use_range) {
         if (mpctx->opts->play_frames > 0)
             ret = MPMAX(ret, 1.0 -
@@ -730,6 +759,7 @@ static void handle_update_cache(struct MPContext *mpctx)
 
     int cache_buffer = 100;
     bool use_pause_on_low_cache = opts->cache_pause && mpctx->play_dir > 0;
+    double pause_wait = opts->cache_pause_wait;
 
     if (!mpctx->restart_complete) {
         // Audio or video is restarting, and initial buffering is enabled. Make
@@ -738,10 +768,22 @@ static void handle_update_cache(struct MPContext *mpctx)
         use_pause_on_low_cache &= opts->cache_pause_initial &&
                                     (mpctx->video_status == STATUS_READY ||
                                      mpctx->audio_status == STATUS_READY);
+        mpctx->cache_rebuffer_streak = 0;
+        mpctx->cache_last_rebuffer_end = 0;
+    } else if (opts->cache_pause_wait >= 1.0) {
+        if (!mpctx->paused_for_cache && mpctx->cache_rebuffer_streak > 0 &&
+            mpctx->cache_last_rebuffer_end > 0 &&
+            now - mpctx->cache_last_rebuffer_end > 15.0)
+        {
+            mpctx->cache_rebuffer_streak = 0;
+        }
+        if (mpctx->paused_for_cache && mpctx->cache_rebuffer_streak > 0) {
+            pause_wait += MPCLAMP(3.0 - pause_wait, 0.0, mpctx->cache_rebuffer_streak);
+        }
     }
 
-    bool is_low = use_pause_on_low_cache && !s.idle &&
-                  s.ts_info.duration < opts->cache_pause_wait;
+    bool is_low = use_pause_on_low_cache && !s.idle && !s.eof &&
+                  s.ts_info.duration < pause_wait;
 
     // Enter buffering state only if there actually was an underrun (or if
     // initial caching before playback restart is used).
@@ -772,8 +814,24 @@ static void handle_update_cache(struct MPContext *mpctx)
         mpctx->paused_for_cache = need_wait;
         update_internal_pause_state(mpctx);
         force_update = true;
-        if (mpctx->paused_for_cache)
+        if (mpctx->paused_for_cache) {
             mpctx->cache_stop_time = now;
+            if (mpctx->restart_complete && opts->cache_pause_wait >= 1.0) {
+                if (mpctx->cache_last_rebuffer_end > 0 &&
+                    now - mpctx->cache_last_rebuffer_end <= 15.0)
+                {
+                    mpctx->cache_rebuffer_streak =
+                        MPMIN(mpctx->cache_rebuffer_streak + 1, 2);
+                } else {
+                    mpctx->cache_rebuffer_streak = 0;
+                }
+                if (mpctx->cache_rebuffer_streak > 0) {
+                    pause_wait += MPCLAMP(3.0 - pause_wait, 0.0, mpctx->cache_rebuffer_streak);
+                }
+            }
+        } else {
+            mpctx->cache_last_rebuffer_end = now;
+        }
     }
 
     if (!mpctx->paused_for_cache)
@@ -781,7 +839,7 @@ static void handle_update_cache(struct MPContext *mpctx)
 
     if (mpctx->paused_for_cache) {
         cache_buffer =
-            100 * MPCLAMP(s.ts_info.duration / opts->cache_pause_wait, 0, 0.99);
+            100 * MPCLAMP(s.ts_info.duration / pause_wait, 0, 0.99);
         mp_set_timeout(mpctx, 0.2);
     }
 
@@ -1378,6 +1436,8 @@ void run_playloop(struct MPContext *mpctx)
 
     if (mpctx->stop_play)
         return;
+
+    seek_preview_poll(mpctx);
 
     handle_osd_redraw(mpctx);
 

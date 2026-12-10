@@ -60,6 +60,7 @@
 
 #include "core.h"
 #include "command.h"
+#include "seek_preview.h"
 
 // Called from the demuxer thread if a new packet is available, or other changes.
 static void wakeup_demux(void *pctx)
@@ -235,6 +236,7 @@ static void uninit_demuxer(struct MPContext *mpctx)
     talloc_free(demuxers);
 
     disc_nav_reset(mpctx);
+    seek_preview_reset(mpctx);
 }
 
 #define APPEND(s, ...) mp_snprintf_cat(s, sizeof(s), __VA_ARGS__)
@@ -1846,6 +1848,8 @@ static void play_current_file(struct MPContext *mpctx)
     mpctx->last_chapter_flag = false;
     mpctx->last_chapter = -2;
     mpctx->paused = false;
+    mpctx->cache_last_rebuffer_end = 0;
+    mpctx->cache_rebuffer_streak = 0;
     mpctx->playing_msg_shown = false;
     mpctx->max_frames = -1;
     mpctx->video_speed = mpctx->audio_speed = opts->playback_speed;

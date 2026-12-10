@@ -45,15 +45,17 @@ const struct m_sub_options mp_network_conf = {
         {"tls-key-file", OPT_STRING(tls_key_file), .flags = M_OPT_FILE},
         {"network-timeout", OPT_DOUBLE(timeout), M_RANGE(0, DBL_MAX)},
         {"http-proxy", OPT_STRING(http_proxy)},
+        {"proxy", OPT_ALIAS("http-proxy")},
+        {"socks-proxy", OPT_ALIAS("http-proxy")},
+        {"no-proxy", OPT_STRING(no_proxy)},
+        {"http-proxy-http1", OPT_BOOL(http_proxy_http1)},
         {0}
     },
     .size = sizeof(struct mp_network_opts),
     .defaults = &(const struct mp_network_opts){
         .useragent = "libmpv",
         .timeout = 60,
-#if HAVE_LIBCURL || LIBAVFORMAT_VERSION_MAJOR >= 63
         .tls_verify = true,
-#endif
     },
 };
 

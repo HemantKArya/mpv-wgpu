@@ -246,16 +246,16 @@ PY
     fi
 
     if [ "$WITH_CLI" = true ]; then
+      mkdir -p "$CLI_STAGING/bin"
       if [ -d "$BUILD_DIR/mpv.app" ]; then
         cp -a "$BUILD_DIR/mpv.app" "$CLI_STAGING/"
-      fi
-      if [ -f "$BUILD_DIR/mpv" ]; then
-        mkdir -p "$CLI_STAGING/bin" "$CLI_STAGING/lib"
+        ln -s ../mpv.app/Contents/MacOS/mpv "$CLI_STAGING/bin/mpv"
+      else
         cp -p "$BUILD_DIR/mpv" "$CLI_STAGING/bin/mpv"
         if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
-          cp -a "$BUNDLE_LIBS_DIR"/*.dylib "$CLI_STAGING/lib/" 2>/dev/null || true
+          mkdir -p "$CLI_STAGING/lib"
+          cp -a "$BUNDLE_LIBS_DIR"/*.dylib "$CLI_STAGING/lib/"
         fi
-        rmdir "$CLI_STAGING/lib" 2>/dev/null || true
       fi
       [ -f "$STAGING/NOTICE.md" ] && cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       tar -czf "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.tar.gz" -C "$CLI_STAGING" .

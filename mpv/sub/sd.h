@@ -72,6 +72,7 @@ struct mp_sub_filter_opts {
     bool rf_enable;
     bool rf_plain;
     char **rf_items;
+    char **rust_rf_items;
     char **jsre_items;
     bool rf_warn;
 };
@@ -111,6 +112,7 @@ struct sd_filter_functions {
 
 extern const struct sd_filter_functions sd_filter_sdh;
 extern const struct sd_filter_functions sd_filter_regex;
+extern const struct sd_filter_functions sd_filter_rust_regex;
 extern const struct sd_filter_functions sd_filter_jsre;
 
 
