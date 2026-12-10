@@ -98,7 +98,8 @@ publish_static_pc_metadata() {
   # ordinary pkg-config consumers so system packages can still be linked shared.
   for pc in "$PREFIX_POSIX"/lib/pkgconfig/*.pc; do
     awk -v installed_prefix="$PREFIX_WIN" '
-      /^prefix=/ { print "prefix=${pcfiledir}/../.."; next }
+      BEGIN { print "prefix=${pcfiledir}/../.." }
+      /^prefix[[:space:]]*=/ { next }
       {
         while (sub(/\\$/, ""))
           if (getline continuation > 0)
