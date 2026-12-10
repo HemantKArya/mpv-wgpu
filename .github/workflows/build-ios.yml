@@ -25,6 +25,7 @@ jobs:
   build:
     name: iOS (${{ matrix.platform }}-${{ matrix.arch }})
     runs-on: macos-15
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -111,7 +112,7 @@ jobs:
           curl -fsSLO "https://download.savannah.gnu.org/releases/freetype/freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
           tar -xf "freetype-${{ env.FREETYPE_VERSION }}.tar.xz"
           meson setup "freetype-${{ env.FREETYPE_VERSION }}/build" "freetype-${{ env.FREETYPE_VERSION }}" \
-            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --buildtype=release --default-library=static \
             -Dbrotli=disabled -Dbzip2=disabled -Dharfbuzz=disabled -Dpng=disabled -Dzlib=enabled
           ninja -C "freetype-${{ env.FREETYPE_VERSION }}/build" install
 
@@ -119,7 +120,7 @@ jobs:
           curl -fsSLO "https://github.com/fribidi/fribidi/releases/download/v${{ env.FRIBIDI_VERSION }}/fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
           tar -xf "fribidi-${{ env.FRIBIDI_VERSION }}.tar.xz"
           meson setup "fribidi-${{ env.FRIBIDI_VERSION }}/build" "fribidi-${{ env.FRIBIDI_VERSION }}" \
-            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --buildtype=release --default-library=static \
             -Ddocs=false -Dtests=false -Dbin=false
           ninja -C "fribidi-${{ env.FRIBIDI_VERSION }}/build" install
 
@@ -127,7 +128,7 @@ jobs:
           curl -fsSLO "https://github.com/harfbuzz/harfbuzz/releases/download/${{ env.HARFBUZZ_VERSION }}/harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
           tar -xf "harfbuzz-${{ env.HARFBUZZ_VERSION }}.tar.xz"
           meson setup "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" "harfbuzz-${{ env.HARFBUZZ_VERSION }}" \
-            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --buildtype=release --default-library=static \
             -Dtests=disabled -Ddocs=disabled -Dutilities=disabled
           ninja -C "harfbuzz-${{ env.HARFBUZZ_VERSION }}/build" install
 
@@ -135,11 +136,12 @@ jobs:
           curl -fsSLO "https://github.com/libass/libass/releases/download/${{ env.LIBASS_VERSION }}/libass-${{ env.LIBASS_VERSION }}.tar.xz"
           tar -xf "libass-${{ env.LIBASS_VERSION }}.tar.xz"
           meson setup "libass-${{ env.LIBASS_VERSION }}/build" "libass-${{ env.LIBASS_VERSION }}" \
-            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --default-library=static \
+            --cross-file "$PREFIX/cross.meson" --prefix="$PREFIX" --buildtype=release --default-library=static \
             -Dasm=disabled -Dlibunibreak=disabled -Dfontconfig=disabled -Dcoretext=enabled
           ninja -C "libass-${{ env.LIBASS_VERSION }}/build" install
 
-          # ffmpeg (static, VideoToolbox enabled)
+          # FFmpeg's audiotoolbox output device uses macOS HAL APIs.
+          # Keep AudioToolbox codecs and VideoToolbox enabled on iOS.
           curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
           tar -xf "ffmpeg-${{ env.FFMPEG_VERSION }}.tar.xz"
           mkdir -p ffmpeg-build && cd ffmpeg-build
@@ -154,10 +156,12 @@ jobs:
             --ranlib="$RANLIB" \
             --enable-static \
             --disable-shared \
+            --disable-debug \
             --disable-doc \
             --disable-programs \
             --enable-videotoolbox \
             --enable-audiotoolbox \
+            --disable-outdev=audiotoolbox \
             --enable-securetransport \
             --extra-cflags="$COMMON_FLAGS" \
             --extra-ldflags="$COMMON_FLAGS"

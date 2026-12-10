@@ -219,7 +219,10 @@ fn fill_stats(st: StreamStats, variant: i32, out: *mut MpvNetStats) {
     }
 }
 
-static VERSION_STR: &[u8] = b"mpv-net 0.2.0 (tokio + reqwest HTTP/2+3 resilient spool)\0";
+#[cfg(feature = "http3")]
+static VERSION_STR: &[u8] = b"mpv-net 0.2.0 (HTTP/1.1, HTTP/2, HTTP/3)\0";
+#[cfg(not(feature = "http3"))]
+static VERSION_STR: &[u8] = b"mpv-net 0.2.0 (HTTP/1.1, HTTP/2)\0";
 
 #[no_mangle]
 pub extern "C" fn mpv_net_version() -> *const c_char {
