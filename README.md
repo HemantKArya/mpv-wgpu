@@ -11,7 +11,7 @@ The native graphics sources come from [mpv upstream commit `afd3864`](https://gi
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](.github/workflows/)
 [![License](https://img.shields.io/badge/License-GPLv2%2B%20%2F%20MIT%20%2F%20Apache--2.0-555?style=flat-square)](NOTICE.md)
 
-[API Reference](DOCS/API.md) · [Changelog](CHANGELOG.md) · [Notices](NOTICE.md) · [Report Bug](https://github.com/HemantKArya/mpvx/issues)
+[API Reference](DOCS/API.md) Â· [Changelog](CHANGELOG.md) Â· [Notices](NOTICE.md) Â· [Report Bug](https://github.com/HemantKArya/mpvx/issues)
 
 </div>
 
@@ -76,6 +76,12 @@ mpv --proxy=http://127.0.0.1:8080 --no-proxy=localhost,127.0.0.1,.local https://
 ```
 
 ---
+
+The source baseline is [upstream mpv at afd3864](https://github.com/mpv-player/mpv/commit/afd3864).
+The native audio implementation remains available with Meson `-Drust-audio=false`.
+On Unix, add `--input-ipc-async=yes` to enable the Rust listener for
+`--input-ipc-server`. Existing IPC transports and POSIX subtitle filters keep
+their original behavior. `--sub-filter-rust-regex-append` selects the Rust subtitle filter.
 
 ## API & Options Reference
 

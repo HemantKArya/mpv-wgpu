@@ -72,14 +72,12 @@ sources = files(
     'audio/filter/af_lavfi_tempo.c',
     'audio/filter/af_scaletempo.c',
     'audio/filter/af_scaletempo2.c',
-    'audio/filter/af_scaletempo2_internals.c',
     'audio/fmt-conversion.c',
     'audio/format.c',
     'audio/out/ao.c',
     'audio/out/ao_lavc.c',
     'audio/out/ao_null.c',
     'audio/out/ao_pcm.c',
-    'audio/out/buffer.c',
 
     ## Core
     'common/av_common.c',
@@ -289,6 +287,14 @@ sources = files(
     'ta/ta_talloc.c',
     'ta/ta_utils.c',
 )
+
+features += {'rust-audio': get_option('rust-audio')}
+if features['rust-audio']
+    sources += files('audio/filter/af_scaletempo2_rust.c', 'audio/out/buffer_rust.c')
+else
+    sources += files('audio/filter/af_scaletempo2_internals.c', 'audio/out/buffer.c')
+endif
+
 
 
 # compiler stuff
