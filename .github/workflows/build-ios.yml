@@ -178,7 +178,12 @@ jobs:
           export "AR_${RUST_ENV_LOWER}=$AR_IOS"
           export "CFLAGS_${RUST_ENV_LOWER}=-arch ${{ matrix.arch }} -isysroot $SDKROOT ${{ matrix.min_flag }}"
 
+          bash scripts/fetch-libplacebo.sh
           meson setup mpv/build mpv \
+            -Dforce_fallback_for=libplacebo \
+            -Dlibplacebo:vulkan=disabled \
+            -Dlibplacebo:opengl=enabled \
+            -Dios-gl=enabled \
             --cross-file "$PREFIX/cross.meson" \
             --buildtype=release \
             --default-library=static \
@@ -199,7 +204,7 @@ jobs:
           PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir -p ios-bundle-libs
           cp -p "$PREFIX/lib/"*.a ios-bundle-libs/
-          cp -p "target/${{ matrix.rust_target }}/release/libmpv_wgpu.a" ios-bundle-libs/
+          cp -p mpv/build/rust/libmpvx_core.a mpv/build/subprojects/libplacebo/src/libplacebo.a ios-bundle-libs/
           VER="${{ inputs.version || 'dev' }}"
           bash scripts/package-libmpv.sh \
             --platform ${{ matrix.platform }} \

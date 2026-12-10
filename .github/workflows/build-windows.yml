@@ -49,6 +49,8 @@ jobs:
             meson:p
             ninja:p
             pkgconf:p
+            libplacebo:p
+            vulkan-headers:p
             python:p
             rust:p
 
@@ -67,12 +69,12 @@ jobs:
         run: |
           PREFIX_WIN="$(cygpath -m "$PWD/win-prefix/${{ matrix.arch }}")"
           export MSYS2_ENV_CONV_EXCL="PKG_CONFIG_LIBDIR;PKG_CONFIG_PATH"
-          export PKG_CONFIG_LIBDIR="$PREFIX_WIN/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX_WIN/lib/pkgconfig"
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dstrip=true \
             --prefer-static \
+            -Dd3d11=enabled \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \

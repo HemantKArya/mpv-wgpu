@@ -25,7 +25,10 @@
 
 #include "config.h"
 
-#include "mpv_wgpu.h"
+#include <libplacebo/config.h>
+
+#include "mpv_net.h"
+#include "stream/stream_curl.h"
 
 #include "mpv_talloc.h"
 
@@ -162,7 +165,8 @@ void mp_print_version(struct mp_log *log, int always)
     mp_msg(log, v, "%s %s\n", mpv_version, mpv_copyright);
     if (strcmp(mpv_builddate, "UNKNOWN"))
         mp_msg(log, v, " built on %s\n", mpv_builddate);
-    mp_msg(log, v, "wgpu renderer: %s\n", mpv_wgpu_version());
+    mp_msg(log, v, "libplacebo version: %s\n", PL_VERSION);
+    mp_msg(log, v, "mpv-net version: %s\n", mpv_net_version());
     check_library_versions(log, v);
     // Only in verbose mode.
     if (!always) {
@@ -293,6 +297,9 @@ struct MPContext *mp_create(void)
 
     demux_packet_pool_init(mpctx->global);
     stats_global_init(mpctx->global);
+#if HAVE_LIBCURL
+    mp_curl_global_init(mpctx->global);
+#endif
 
     // Nothing must call mp_msg*() and related before this
     mp_msg_init(mpctx->global);

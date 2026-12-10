@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{DiskSpoolHandle, SparseSpoolCache};
@@ -35,8 +35,6 @@ pub struct StreamStats {
 struct ActiveChunk {
     data: Mutex<Vec<u8>>,
     expected_len: usize,
-    done: AtomicBool,
-    failed: AtomicBool,
 }
 
 impl ActiveChunk {
@@ -44,8 +42,6 @@ impl ActiveChunk {
         Self {
             data: Mutex::new(Vec::with_capacity(expected_len.min(8 * 1024 * 1024))),
             expected_len,
-            done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +88,12 @@ impl StreamInner {
         self.closed.load(Ordering::Acquire) || self.master_cancel.is_cancelled()
     }
 
+    fn prefetch_lookahead(&self) -> u64 {
+        (self.cfg.concurrency.clamp(1, 16) * 2).max(4).min(
+            (self.cfg.max_cache_bytes / self.chunk_size).saturating_sub(1).max(2),
+        ) as u64
+    }
+
     fn current_url(&self) -> String {
         self.url.read().unwrap().clone()
     }
@@ -129,31 +131,56 @@ impl StreamInner {
         record_global_bandwidth(bytes, elapsed);
     }
 
-    fn extend_range_with_active(&self, mut rstart: u64, mut rend: u64) -> (u64, u64) {
+    // Report one contiguous byte interval. An isolated tail prefetch must not
+    // make every byte between the playhead and the end look buffered.
+    fn buffered_range(
+        &self,
+        cache: &SparseSpoolCache,
+        tail: Option<&(u64, Vec<u8>)>,
+    ) -> (u64, u64) {
         let csz = self.chunk_size as u64;
-        let total = self.total_size;
-        let acs = self.active_chunks.lock().unwrap();
-        let mut has_any = rend > rstart;
-        for (&idx, ac) in acs.iter() {
-            let len = ac.current_len() as u64;
-            if len == 0 {
-                continue;
-            }
-            let s = idx.saturating_mul(csz);
-            let mut e = s.saturating_add(len);
-            if let Some(t) = total {
-                e = e.min(t);
-            }
-            if !has_any {
-                rstart = s;
-                rend = e;
-                has_any = true;
+        let limit = self.downloaded_end.load(Ordering::Acquire);
+        let pos = if tail.is_some() {
+            limit.saturating_sub(1)
+        } else {
+            self.read_pos.load(Ordering::Acquire)
+        };
+        let active = self.active_chunks.lock().unwrap();
+        let chunk_len = |idx: u64| {
+            let len = cache.complete_chunk_len(idx);
+            let len = if len > 0 {
+                len
+            } else if let Some((_, bytes)) = tail.filter(|(tail_idx, _)| *tail_idx == idx) {
+                bytes.len() as u64
             } else {
-                rstart = rstart.min(s);
-                rend = rend.max(e);
-            }
+                active.get(&idx).map_or(0, |chunk| chunk.current_len() as u64)
+            };
+            len.min(limit.saturating_sub(idx.saturating_mul(csz)))
+        };
+
+        let mut first = pos / csz;
+        let mut last = first;
+        let mut len = chunk_len(first);
+        if len == 0 && pos % csz == 0 && first > 0 && chunk_len(first - 1) == csz {
+            first -= 1;
+            last = first;
+            len = csz;
         }
-        (rstart, rend)
+        if len == 0 || (last == pos / csz && len < pos % csz) {
+            return (0, 0);
+        }
+        while first > 0 && chunk_len(first - 1) == csz {
+            first -= 1;
+        }
+        while len == csz {
+            let next_len = chunk_len(last + 1);
+            if next_len == 0 {
+                break;
+            }
+            last += 1;
+            len = next_len;
+        }
+        (first * csz, last * csz + len)
     }
 
     fn try_refresh_url(&self, status_code: u16) -> Option<String> {
@@ -168,45 +195,56 @@ impl StreamInner {
         Some(next)
     }
 
-    fn append_sequential_bytes(&self, bytes: &[u8]) -> Vec<(u64, Bytes)> {
-        if bytes.is_empty() {
-            return Vec::new();
-        }
-        let csz = self.chunk_size;
-        let cur_idx = self.read_pos.load(Ordering::Acquire) / (csz as u64);
-        let mut all_evicted = Vec::new();
-        {
-            // Consistent lock ordering: seq_tail -> cache. Holding seq_tail across
-            // cache insertion prevents readers from seeing an empty gap when a
-            // completed block moves from seq_tail into cache.
-            let mut tail = self.seq_tail.lock().unwrap();
-            let mut src = bytes;
-            while !src.is_empty() {
-                let space = csz.saturating_sub(tail.1.len());
-                let take = src.len().min(space);
-                tail.1.extend_from_slice(&src[..take]);
-                src = &src[take..];
-                if tail.1.len() == csz {
+    async fn append_sequential_bytes(self: &Arc<Self>, mut bytes: &[u8]) {
+        let csz = self.chunk_size as u64;
+        let budget_chunks = (self.cfg.max_cache_bytes / self.chunk_size).max(2) as u64;
+        while !bytes.is_empty() {
+            if self.is_cancelled() {
+                return;
+            }
+
+            // The spool is only for history. Reserve a RAM window for unread
+            // bytes so slow or paused playback also works with a full spool.
+            let progress = self.prefetch_notify.notified();
+            let (consumed, evicted) = {
+                let mut tail = self.seq_tail.lock().unwrap();
+                let cur_idx = self.read_pos.load(Ordering::Acquire) / csz;
+                let limit = cur_idx.saturating_add(budget_chunks).saturating_mul(csz);
+                let end = self.downloaded_end.load(Ordering::Acquire);
+                let count = bytes.len().min(limit.saturating_sub(end) as usize)
+                    .min(self.chunk_size - tail.1.len());
+                tail.1.extend_from_slice(&bytes[..count]);
+
+                let evicted = if tail.1.len() == self.chunk_size {
                     let idx = tail.0;
                     let frozen = Bytes::from(std::mem::take(&mut tail.1));
                     tail.0 += 1;
-                    tail.1.reserve(csz.min(1024 * 1024));
-                    let mut g = self.cache.lock().unwrap();
-                    let ev = g.insert(idx, frozen, cur_idx, self.is_sequential);
-                    all_evicted.extend(ev);
+                    self.cache.lock().unwrap().insert(idx, frozen, cur_idx, true)
+                } else {
+                    Vec::new()
+                };
+                self.downloaded_end.fetch_add(count as u64, Ordering::Release);
+                (count, evicted)
+            };
+
+            if consumed == 0 {
+                tokio::select! {
+                    _ = self.master_cancel.cancelled() => return,
+                    _ = progress => {},
                 }
+                continue;
             }
-            self.downloaded_end
-                .fetch_add(bytes.len() as u64, Ordering::Release);
+            bytes = &bytes[consumed..];
+            self.bytes_downloaded.fetch_add(consumed as u64, Ordering::Relaxed);
+            self.chunk_notify.notify_waiters();
+            flush_spills_async(Arc::clone(self), evicted).await;
         }
-        self.chunk_notify.notify_waiters();
-        all_evicted
     }
 
     fn flush_sequential_tail(&self) -> Vec<(u64, Bytes)> {
-        let cur_idx = self.read_pos.load(Ordering::Acquire) / (self.chunk_size as u64);
         let evicted = {
             let mut tail = self.seq_tail.lock().unwrap();
+            let cur_idx = self.read_pos.load(Ordering::Acquire) / (self.chunk_size as u64);
             if !tail.1.is_empty() {
                 let idx = tail.0;
                 let frozen = Bytes::from(std::mem::take(&mut tail.1));
@@ -473,7 +511,6 @@ async fn finalize_active_chunk(
                 let mut ag = active.data.lock().unwrap();
                 Bytes::from(std::mem::take(&mut *ag))
             };
-            active.done.store(true, Ordering::Release);
             let len = frozen.len();
             let evicted = g.insert(
                 idx,
@@ -483,7 +520,6 @@ async fn finalize_active_chunk(
             );
             Some((len, evicted))
         } else {
-            active.failed.store(true, Ordering::Release);
             None
         }
     };
@@ -498,21 +534,16 @@ fn fail_active_chunk(
     inner: &Arc<StreamInner>,
     idx: u64,
     epoch: u64,
-    active: &Arc<ActiveChunk>,
     seek_tok: &CancellationToken,
     err: String,
 ) {
-    active.failed.store(true, Ordering::Release);
     {
         let mut cg = inner.cache.lock().unwrap();
         if cg.epoch == epoch {
             cg.in_flight.remove(&idx);
             inner.active_chunks.lock().unwrap().remove(&idx);
             if !inner.is_cancelled() && !seek_tok.is_cancelled() {
-                let mut fe = inner.fatal_error.lock().unwrap();
-                if fe.is_none() {
-                    *fe = Some(err);
-                }
+                cg.chunk_errors.insert(idx, err);
             }
         }
     }
@@ -726,7 +757,7 @@ impl Drop for ActiveReqGuard<'_> {
 
 fn spawn_chunk_fetch_progressive(
     inner: Arc<StreamInner>,
-    sem: Option<Arc<Semaphore>>,
+    permit: Option<OwnedSemaphorePermit>,
     idx: u64,
     epoch: u64,
     tok: CancellationToken,
@@ -744,34 +775,19 @@ fn spawn_chunk_fetch_progressive(
     let end = (start + chunk_sz - 1).min(total - 1);
 
     shared_runtime().spawn(async move {
-        let _permit = if let Some(ref sem) = sem {
-            let p = tokio::select! {
-                _ = inner.master_cancel.cancelled() => None,
-                _ = tok.cancelled() => None,
-                p = Arc::clone(sem).acquire_owned() => p.ok(),
-            };
-            let Some(permit) = p else {
-                let mut g = inner.cache.lock().unwrap();
-                if g.epoch == epoch {
-                    g.in_flight.remove(&idx);
-                    inner.active_chunks.lock().unwrap().remove(&idx);
-                }
-                inner.chunk_notify.notify_waiters();
-                return;
-            };
-            Some(permit)
-        } else {
-            None
-        };
-
+        if tok.is_cancelled() || inner.is_cancelled() {
+            return;
+        }
         inner.active_requests.fetch_add(1, Ordering::Relaxed);
         let _req_guard = ActiveReqGuard(&inner.active_requests);
         let t0 = Instant::now();
 
         match fetch_range_progressive_from(&inner, idx, start, end, epoch, &tok, &active, 0).await {
             Ok(()) => finalize_active_chunk(&inner, idx, epoch, &active, t0).await,
-            Err(err) => fail_active_chunk(&inner, idx, epoch, &active, &tok, err),
+            Err(err) => fail_active_chunk(&inner, idx, epoch, &tok, err),
         }
+        drop(permit);
+        inner.prefetch_notify.notify_one();
     });
 }
 
@@ -796,7 +812,7 @@ fn finish_initial_chunk_fetch(
                 return;
             }
             Err((e, _)) if e == "Cancelled" => {
-                fail_active_chunk(&inner, 0, 0, &active, &tok, e);
+                fail_active_chunk(&inner, 0, 0, &tok, e);
                 return;
             }
             Err((_e, stalled)) => {
@@ -815,25 +831,25 @@ fn finish_initial_chunk_fetch(
         let end = (expected.saturating_sub(1)) as u64;
         match fetch_range_progressive_from(&inner, 0, 0, end, 0, &tok, &active, 1).await {
             Ok(()) => finalize_active_chunk(&inner, 0, 0, &active, open_t0).await,
-            Err(err) => fail_active_chunk(&inner, 0, 0, &active, &tok, err),
+            Err(err) => fail_active_chunk(&inner, 0, 0, &tok, err),
         }
     });
 }
 
 fn run_prefetch_coordinator(inner: Arc<StreamInner>) {
     let conc = inner.cfg.concurrency.clamp(1, 16);
-    let sem = Arc::new(Semaphore::new(conc));
-    let lookahead = (conc * 2).max(4).min(
-        (inner.cfg.max_cache_bytes / inner.chunk_size.max(1))
-            .saturating_sub(1)
-            .max(2),
-    ) as u64;
+    if conc == 1 {
+        return;
+    }
+    // Leave one connection slot available for the chunk playback needs now.
+    let sem = Arc::new(Semaphore::new(conc - 1));
+    let lookahead = inner.prefetch_lookahead();
 
     // Speculative MP4 moov / MKV Cues tail prefetch right on open
     if inner.cfg.prefetch_tail {
-        if let Some(total) = inner.total_size {
-            let csz = inner.chunk_size as u64;
-            if total > csz * 2 {
+        let csz = inner.chunk_size as u64;
+        if let Some(total) = inner.total_size.filter(|total| *total > csz * 2) {
+            if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                 let last_idx = (total - 1) / csz;
                 let start = last_idx * csz;
                 let end = (start + csz - 1).min(total - 1);
@@ -851,7 +867,7 @@ fn run_prefetch_coordinator(inner: Arc<StreamInner>) {
                 };
                 spawn_chunk_fetch_progressive(
                     Arc::clone(&inner),
-                    Some(Arc::clone(&sem)),
+                    Some(permit),
                     last_idx,
                     epoch,
                     tok,
@@ -889,35 +905,41 @@ fn run_prefetch_coordinator(inner: Arc<StreamInner>) {
                 continue;
             }
 
-            let cur_idx = inner.read_pos.load(Ordering::Acquire) / csz;
             let dl = inner.bytes_downloaded.load(Ordering::Relaxed);
             let cur_lookahead = if dl < csz { lookahead.min(2) } else { lookahead };
             let mut to_fetch = Vec::new();
             let (epoch, tok) = {
                 let mut g = inner.cache.lock().unwrap();
                 let mut acs = inner.active_chunks.lock().unwrap();
+                let cur_idx = inner.read_pos.load(Ordering::Acquire) / csz;
+                g.chunk_errors.retain(|&idx, _| idx >= cur_idx && idx <= cur_idx + lookahead);
                 for offset in 0..=cur_lookahead {
                     let idx = cur_idx + offset;
                     if idx >= max_chunks {
                         break;
                     }
-                    if !g.contains(idx) && !g.in_flight.contains(&idx) {
+                    if !g.contains(idx) && !g.in_flight.contains(&idx) &&
+                        !g.chunk_errors.contains_key(&idx)
+                    {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            break;
+                        };
                         let start = idx * csz;
                         let end = (start + csz - 1).min(total - 1);
                         let expected = (end - start + 1) as usize;
                         let ac = Arc::new(ActiveChunk::new(expected));
                         g.in_flight.insert(idx);
                         acs.insert(idx, Arc::clone(&ac));
-                        to_fetch.push((idx, ac));
+                        to_fetch.push((idx, ac, permit));
                     }
                 }
                 (g.epoch, g.seek_cancel.clone())
             };
 
-            for (idx, ac) in to_fetch {
+            for (idx, ac, permit) in to_fetch {
                 spawn_chunk_fetch_progressive(
                     Arc::clone(&inner),
-                    Some(Arc::clone(&sem)),
+                    Some(permit),
                     idx,
                     epoch,
                     tok.clone(),
@@ -956,25 +978,9 @@ fn run_sequential_pump(inner: Arc<StreamInner>, mut resp: Response) {
             let disconnect_reason = match next {
                 Ok(Ok(Some(chunk))) => {
                     reconnect_attempts = 0;
-                    let evicted = if skip_prefix > 0 {
-                        let skip = (chunk.len() as u64).min(skip_prefix) as usize;
-                        skip_prefix -= skip as u64;
-                        if skip < chunk.len() {
-                            let rem = &chunk[skip..];
-                            inner
-                                .bytes_downloaded
-                                .fetch_add(rem.len() as u64, Ordering::Relaxed);
-                            inner.append_sequential_bytes(rem)
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        inner
-                            .bytes_downloaded
-                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        inner.append_sequential_bytes(&chunk)
-                    };
-                    flush_spills_async(Arc::clone(&inner), evicted).await;
+                    let skip = (chunk.len() as u64).min(skip_prefix) as usize;
+                    skip_prefix -= skip as u64;
+                    inner.append_sequential_bytes(&chunk[skip..]).await;
                     continue;
                 }
                 Ok(Ok(None)) => {
@@ -1452,27 +1458,43 @@ impl FastHttpStream {
     }
 
     pub fn read(&self, out: &mut [u8]) -> Result<usize, String> {
-        if out.is_empty() {
-            return Ok(0);
-        }
+        self.read_interruptible(out, None)
+    }
+
+    pub(crate) fn read_interruptible(
+        &self,
+        out: &mut [u8],
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, String> {
         if self.inner.is_sequential {
-            self.read_sequential(out)
+            self.read_sequential(out, interrupt)
         } else {
-            self.read_range(out)
+            self.read_range(out, interrupt)
         }
     }
 
-    fn read_sequential(&self, out: &mut [u8]) -> Result<usize, String> {
+    fn read_sequential(
+        &self,
+        out: &mut [u8],
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, String> {
         let inner = &self.inner;
         let csz = inner.chunk_size as u64;
         let mut total_copied = 0usize;
 
         while total_copied < out.len() {
-            if inner.is_cancelled() {
+            let stop_reason = if inner.is_cancelled() {
+                Some("Cancelled")
+            } else if interrupt.is_some_and(|check| check()) {
+                Some("Interrupted")
+            } else {
+                None
+            };
+            if let Some(reason) = stop_reason {
                 return if total_copied > 0 {
                     Ok(total_copied)
                 } else {
-                    Err("Cancelled".to_string())
+                    Err(reason.to_string())
                 };
             }
             let pos = inner.read_pos.load(Ordering::Acquire);
@@ -1483,7 +1505,7 @@ impl FastHttpStream {
                 if total_copied > 0 {
                     break;
                 }
-                if let Some(err) = inner.fatal_error.lock().unwrap().take() {
+                if let Some(err) = inner.fatal_error.lock().unwrap().clone() {
                     return Err(err);
                 }
                 if is_eof {
@@ -1501,7 +1523,7 @@ impl FastHttpStream {
                     tokio::select! {
                         _ = inner.master_cancel.cancelled() => {},
                         _ = notified => {},
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {},
                     }
                 });
                 continue;
@@ -1518,11 +1540,14 @@ impl FastHttpStream {
                     out[total_copied..total_copied + n].copy_from_slice(&chunk[off..off + n]);
                     total_copied += n;
                     inner.read_pos.fetch_add(n as u64, Ordering::Release);
+                    inner.prefetch_notify.notify_one();
                     continue;
                 }
             }
 
-            // Byte exists logically (dl_end > pos) but was evicted with DiskCacheMode::Off
+            if total_copied > 0 {
+                break;
+            }
             return Err(format!(
                 "Sequential cache evicted byte offset {pos} (enable disk cache to seek further back)"
             ));
@@ -1531,18 +1556,29 @@ impl FastHttpStream {
         Ok(total_copied)
     }
 
-    fn read_range(&self, out: &mut [u8]) -> Result<usize, String> {
+    fn read_range(
+        &self,
+        out: &mut [u8],
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, String> {
         let inner = &self.inner;
         let total = inner.total_size.unwrap_or(0);
         let csz = inner.chunk_size as u64;
         let mut total_copied = 0usize;
 
         while total_copied < out.len() {
-            if inner.is_cancelled() {
+            let stop_reason = if inner.is_cancelled() {
+                Some("Cancelled")
+            } else if interrupt.is_some_and(|check| check()) {
+                Some("Interrupted")
+            } else {
+                None
+            };
+            if let Some(reason) = stop_reason {
                 return if total_copied > 0 {
                     Ok(total_copied)
                 } else {
-                    Err("Cancelled".to_string())
+                    Err(reason.to_string())
                 };
             }
             let pos = inner.read_pos.load(Ordering::Acquire);
@@ -1623,6 +1659,7 @@ impl FastHttpStream {
                         }
                         continue;
                     }
+                    inner.cache.lock().unwrap().forget_disk_chunk(idx, total);
                 }
                 CacheLookup::ActivePending | CacheLookup::Miss => {}
             }
@@ -1632,11 +1669,11 @@ impl FastHttpStream {
                 break;
             }
 
-            if let Some(err) = inner.fatal_error.lock().unwrap().take() {
-                return Err(err);
-            }
             {
                 let mut g = inner.cache.lock().unwrap();
+                if let Some(error) = g.chunk_errors.get(&idx) {
+                    return Err(error.clone());
+                }
                 if !g.contains(idx) && !g.in_flight.contains(&idx) {
                     let start = idx * csz;
                     let end = (start + csz - 1).min(total - 1);
@@ -1676,7 +1713,7 @@ impl FastHttpStream {
                     if g.contains(idx)
                         || active_ready
                         || inner.is_cancelled()
-                        || inner.fatal_error.lock().unwrap().is_some()
+                        || g.chunk_errors.contains_key(&idx)
                     {
                         return;
                     }
@@ -1684,7 +1721,7 @@ impl FastHttpStream {
                 tokio::select! {
                     _ = inner.master_cancel.cancelled() => {},
                     _ = notified => {},
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {},
                 }
             });
         }
@@ -1695,24 +1732,19 @@ impl FastHttpStream {
     pub fn seek(&self, pos: u64) -> Result<u64, String> {
         let inner = &self.inner;
         if inner.is_sequential {
-            let (cstart, cend) = self.cached_range();
-            let dl_end = inner.downloaded_end.load(Ordering::Acquire);
-            let upper = cend.max(dl_end);
-            if pos >= cstart && pos <= upper {
-                let target_idx = pos / (inner.chunk_size as u64);
-                let in_cache = {
-                    let tail = inner.seq_tail.lock().unwrap();
-                    tail.0 == target_idx || inner.cache.lock().unwrap().contains(target_idx)
-                };
-                if in_cache || pos == dl_end {
-                    inner.seeks.fetch_add(1, Ordering::Relaxed);
-                    inner.read_pos.store(pos, Ordering::Release);
-                    *inner.fatal_error.lock().unwrap() = None;
-                    return Ok(pos);
-                }
+            let tail = inner.seq_tail.lock().unwrap();
+            let cache = inner.cache.lock().unwrap();
+            let (start, end) = inner.buffered_range(&cache, Some(&tail));
+            if pos >= start && pos <= end &&
+                (end > start || pos == inner.downloaded_end.load(Ordering::Acquire))
+            {
+                inner.seeks.fetch_add(1, Ordering::Relaxed);
+                inner.read_pos.store(pos, Ordering::Release);
+                inner.prefetch_notify.notify_one();
+                return Ok(pos);
             }
             return Err(format!(
-                "Sequential stream cannot seek outside cached range [{cstart}, {upper}] (requested {pos})"
+                "Sequential stream cannot seek outside cached range [{start}, {end}] (requested {pos})"
             ));
         }
 
@@ -1724,23 +1756,20 @@ impl FastHttpStream {
         let csz = inner.chunk_size as u64;
         let target_idx = clamped / csz;
 
-        inner.seeks.fetch_add(1, Ordering::Relaxed);
-        inner.read_pos.store(clamped, Ordering::Release);
-
         let mut g = inner.cache.lock().unwrap();
-        let need_cancel_inflight = !g.contains(target_idx) && !g.in_flight.contains(&target_idx);
+        inner.seeks.fetch_add(1, Ordering::Relaxed);
+        let old_idx = inner.read_pos.swap(clamped, Ordering::AcqRel) / csz;
+        g.chunk_errors.clear();
+        let need_cancel_inflight = !g.in_flight.contains(&target_idx) &&
+            (!g.contains(target_idx) || old_idx.abs_diff(target_idx) > inner.prefetch_lookahead());
         if need_cancel_inflight {
             g.seek_cancel.cancel();
             g.seek_cancel = inner.master_cancel.child_token();
             g.epoch = g.epoch.wrapping_add(1);
             g.in_flight.clear();
-            let mut acs = inner.active_chunks.lock().unwrap();
-            for (_, ac) in acs.drain() {
-                ac.failed.store(true, Ordering::Release);
-            }
+            inner.active_chunks.lock().unwrap().clear();
         }
         drop(g);
-        *inner.fatal_error.lock().unwrap() = None;
         inner.chunk_notify.notify_waiters();
         inner.prefetch_notify.notify_one();
         Ok(clamped)
@@ -1752,23 +1781,15 @@ impl FastHttpStream {
         }
         *self.inner.url.write().unwrap() = new_url.to_string();
         self.inner.url_refreshes.fetch_add(1, Ordering::Relaxed);
-        *self.inner.fatal_error.lock().unwrap() = None;
+        self.inner.cache.lock().unwrap().chunk_errors.clear();
         self.inner.chunk_notify.notify_waiters();
         self.inner.prefetch_notify.notify_one();
     }
 
     pub fn cached_range(&self) -> (u64, u64) {
-        let g = self.inner.cache.lock().unwrap();
-        let (rstart, rend) = g.cached_byte_range(self.inner.total_size);
-        let (start, mut end) = self.inner.extend_range_with_active(rstart, rend);
-        drop(g);
-        if self.inner.is_sequential {
-            let dl_end = self.inner.downloaded_end.load(Ordering::Acquire);
-            if dl_end > end {
-                end = dl_end;
-            }
-        }
-        (start, end)
+        let tail = self.inner.is_sequential.then(|| self.inner.seq_tail.lock().unwrap());
+        let cache = self.inner.cache.lock().unwrap();
+        self.inner.buffered_range(&cache, tail.as_deref())
     }
 
     pub fn size(&self) -> Option<u64> {
@@ -1795,15 +1816,13 @@ impl FastHttpStream {
     }
 
     pub fn stats(&self) -> StreamStats {
+        let tail = self.inner.is_sequential.then(|| self.inner.seq_tail.lock().unwrap());
         let g = self.inner.cache.lock().unwrap();
-        let ram_bytes = g.ram_bytes();
+        let ram_bytes = g.ram_bytes() + tail.as_ref().map_or(0, |tail| tail.1.len() as u64);
         let disk_bytes = g.disk_bytes();
-        let (rs, re) = g.cached_byte_range(self.inner.total_size);
-        let (rstart, mut rend) = self.inner.extend_range_with_active(rs, re);
+        let (rstart, rend) = self.inner.buffered_range(&g, tail.as_deref());
         drop(g);
-        if self.inner.is_sequential {
-            rend = rend.max(self.inner.downloaded_end.load(Ordering::Acquire));
-        }
+        drop(tail);
 
         StreamStats {
             bytes_downloaded: self.inner.bytes_downloaded.load(Ordering::Relaxed),

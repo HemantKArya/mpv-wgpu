@@ -92,6 +92,21 @@ const struct mp_user_filter_entry *vf_list[] = {
 #if HAVE_VAPOURSYNTH
     &vf_vapoursynth,
 #endif
+#if HAVE_VDPAU
+    &vf_vdpaupp,
+#endif
+#if HAVE_VAAPI
+    &vf_vavpp,
+#endif
+#if HAVE_D3D_HWACCEL
+    &vf_d3d11vpp,
+#endif
+#if HAVE_AMF
+    &vf_amf_frc,
+#endif
+#if (HAVE_GL && HAVE_EGL) || HAVE_VULKAN
+    &vf_gpu,
+#endif
 };
 
 static bool get_vf_desc(struct m_obj_desc *dst, int index)

@@ -169,12 +169,14 @@ pub struct SparseSpoolCache {
     chunk_size: usize,
     disk_mode: DiskCacheMode,
     pending_spill: HashMap<u64, Bytes>,
+    pending_spill_bytes: usize,
     disk_keys: BTreeSet<u64>,
     disk_bytes_written: u64,
     pub in_flight: HashSet<u64>,
     pub epoch: u64,
     pub seek_cancel: CancellationToken,
     pub contiguous_high_water: u64,
+    pub(crate) chunk_errors: HashMap<u64, String>,
 }
 
 impl SparseSpoolCache {
@@ -191,12 +193,14 @@ impl SparseSpoolCache {
             chunk_size: chunk_size.max(16 * 1024),
             disk_mode,
             pending_spill: HashMap::new(),
+            pending_spill_bytes: 0,
             disk_keys: BTreeSet::new(),
             disk_bytes_written: 0,
             in_flight: HashSet::new(),
             epoch: 0,
             seek_cancel,
             contiguous_high_water: 0,
+            chunk_errors: HashMap::new(),
         }
     }
 
@@ -242,7 +246,7 @@ impl SparseSpoolCache {
         cur_idx: u64,
         is_sequential: bool,
     ) -> Vec<(u64, Bytes)> {
-        self.pending_spill.remove(&idx);
+        self.remove_pending_spill(idx);
         if let Some(old) = self.ram_chunks.insert(idx, data.clone()) {
             self.ram_bytes = self.ram_bytes.saturating_sub(old.len());
         }
@@ -250,11 +254,34 @@ impl SparseSpoolCache {
         self.evict_excess(idx, cur_idx, is_sequential)
     }
 
+    fn remove_pending_spill(&mut self, idx: u64) {
+        if let Some(bytes) = self.pending_spill.remove(&idx) {
+            self.pending_spill_bytes -= bytes.len();
+        }
+    }
+
     pub fn mark_spilled(&mut self, idx: u64, written_len: usize, ok: bool) {
-        self.pending_spill.remove(&idx);
+        self.remove_pending_spill(idx);
         if ok && self.disk_keys.insert(idx) {
             self.disk_bytes_written = self.disk_bytes_written.saturating_add(written_len as u64);
         }
+    }
+
+    pub(crate) fn forget_disk_chunk(&mut self, idx: u64, total: u64) {
+        if self.disk_keys.remove(&idx) {
+            let remaining = total.saturating_sub(idx.saturating_mul(self.chunk_size as u64));
+            self.disk_bytes_written = self.disk_bytes_written
+                .saturating_sub(remaining.min(self.chunk_size as u64));
+        }
+    }
+
+    pub(crate) fn complete_chunk_len(&self, idx: u64) -> u64 {
+        self.ram_chunks
+            .get(&idx)
+            .or_else(|| self.pending_spill.get(&idx))
+            .map_or_else(|| {
+                if self.disk_keys.contains(&idx) { self.chunk_size as u64 } else { 0 }
+            }, |chunk| chunk.len() as u64)
     }
 
     fn evict_excess(
@@ -263,7 +290,6 @@ impl SparseSpoolCache {
         cur_idx: u64,
         is_sequential: bool,
     ) -> Vec<(u64, Bytes)> {
-        let _ = is_sequential;
         let back_keep = (self.max_ram_bytes / (4 * self.chunk_size)).max(2) as u64;
         let min_keep = cur_idx.saturating_sub(back_keep);
         let should_spill = match self.disk_mode {
@@ -279,22 +305,28 @@ impl SparseSpoolCache {
                 .next()
                 .copied()
                 .filter(|&k| k < min_keep && k != protect_idx && k != cur_idx);
-            let evict_key = if let Some(k) = behind_key {
-                k
-            } else {
+            let evict_key = behind_key.or_else(|| {
                 self.ram_chunks
                     .keys()
                     .copied()
-                    .filter(|&k| k != protect_idx && k != cur_idx)
+                    .filter(|&k| {
+                        k != protect_idx && k != cur_idx &&
+                            (!is_sequential || k < cur_idx || self.disk_keys.contains(&k))
+                    })
                     .max_by_key(|&k| k.abs_diff(cur_idx))
-                    .unwrap_or(protect_idx)
-            };
+            }).unwrap_or(protect_idx);
             if evict_key == protect_idx || evict_key == cur_idx {
                 break;
             }
             if let Some(removed) = self.ram_chunks.remove(&evict_key) {
                 self.ram_bytes = self.ram_bytes.saturating_sub(removed.len());
-                if should_spill && !self.disk_keys.contains(&evict_key) {
+                // Bound pending writes separately from the resident cache.
+                // Slow storage must not turn a seek burst into a RAM backlog.
+                if should_spill && !self.disk_keys.contains(&evict_key) &&
+                    !self.pending_spill.contains_key(&evict_key) &&
+                    removed.len() <= self.max_ram_bytes.saturating_sub(self.pending_spill_bytes)
+                {
+                    self.pending_spill_bytes += removed.len();
                     self.pending_spill.insert(evict_key, removed.clone());
                     spilled.push((evict_key, removed));
                 }
@@ -306,17 +338,11 @@ impl SparseSpoolCache {
     }
 
     pub fn ram_bytes(&self) -> u64 {
-        self.ram_bytes as u64
+        self.ram_bytes.saturating_add(self.pending_spill_bytes) as u64
     }
 
     pub fn disk_bytes(&self) -> u64 {
-        let pending_bytes: u64 = self
-            .pending_spill
-            .iter()
-            .filter(|(k, _)| !self.disk_keys.contains(k))
-            .map(|(_, b)| b.len() as u64)
-            .sum();
-        self.disk_bytes_written.saturating_add(pending_bytes)
+        self.disk_bytes_written
     }
 
     pub fn cached_byte_range(&self, total_size: Option<u64>) -> (u64, u64) {

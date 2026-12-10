@@ -27,7 +27,7 @@
 
 #include "libmpv.h"
 
-#if defined(HAVE_MACOS_COCOA_CB) && HAVE_MACOS_COCOA_CB
+#if HAVE_MACOS_COCOA_CB
 #include "osdep/mac/app_bridge.h"
 #endif
 
@@ -115,7 +115,8 @@ struct mpv_render_context {
 };
 
 const struct render_backend_fns *render_backends[] = {
-    &render_backend_wgpu,
+    &render_backend_gpu_next,
+    &render_backend_gpu,
     &render_backend_sw,
     NULL
 };
@@ -742,7 +743,7 @@ static void uninit(struct vo *vo)
 
 static int preinit(struct vo *vo)
 {
-#if defined(HAVE_MACOS_COCOA_CB) && HAVE_MACOS_COCOA_CB
+#if HAVE_MACOS_COCOA_CB
     cocoa_init_cocoa_cb();
 #else
     if (vo->probing)

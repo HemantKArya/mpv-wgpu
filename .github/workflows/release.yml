@@ -141,9 +141,9 @@ jobs:
           VER="${{ needs.prepare.outputs.version }}"
           TAG="${{ needs.prepare.outputs.tag }}"
           cat > release-notes.md <<EOF
-          # mpv-wgpu + libmpv ${TAG}
+          # mpvx + libmpv ${TAG}
 
-          Cross-platform prebuilt **libmpv** SDKs (compatible with \`libmpv-bins\`) and standalone **mpv** CLI/desktop executables powered by **wgpu**, Rust async streaming (\`mpv-net\`), lock-free audio DSP (\`mpv-audio\`), safe parsers (\`mpv-parse\`), sharded cache (\`mpv-cache\`), and Tokio IPC (\`mpv-ipc\`).
+          Cross-platform prebuilt **libmpv** SDKs (compatible with \`libmpv-bins\`) and standalone **mpv** CLI/desktop executables powered by mpv's native rendering, Rust async streaming (\`mpv-net\`), lock-free audio DSP (\`mpv-audio\`), safe parsers (\`mpv-parse\`), sharded cache (\`mpv-cache\`), and Tokio IPC (\`mpv-ipc\`).
 
           ## Standalone \`mpv\` Executables
 
@@ -187,7 +187,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          name: "mpv-wgpu ${{ needs.prepare.outputs.tag }}"
+          name: "mpvx ${{ needs.prepare.outputs.tag }}"
           body_path: release-notes.md
           draft: ${{ inputs.draft || false }}
           files: release-files/*

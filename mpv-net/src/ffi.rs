@@ -258,11 +258,24 @@ pub unsafe extern "C" fn mpv_net_stream_open(opts: *const MpvNetOpenOpts) -> *mu
     }
 }
 
+pub type MpvNetReadInterrupt = Option<unsafe extern "C" fn(*mut c_void) -> bool>;
+
 #[no_mangle]
 pub unsafe extern "C" fn mpv_net_stream_read(
     s: *mut MpvNetStream,
     buf: *mut u8,
     len: usize,
+) -> i64 {
+    mpv_net_stream_read_interruptible(s, buf, len, None, std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_net_stream_read_interruptible(
+    s: *mut MpvNetStream,
+    buf: *mut u8,
+    len: usize,
+    interrupt: MpvNetReadInterrupt,
+    ctx: *mut c_void,
 ) -> i64 {
     if s.is_null() || buf.is_null() {
         set_err("Null pointer passed to mpv_net_stream_read");
@@ -273,7 +286,8 @@ pub unsafe extern "C" fn mpv_net_stream_read(
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let slice = std::slice::from_raw_parts_mut(buf, len);
-        (&*s).inner.read(slice)
+        let check = interrupt.map(|callback| move || callback(ctx));
+        (&*s).inner.read_interruptible(slice, check.as_ref().map(|f| f as &dyn Fn() -> bool))
     }));
     match res {
         Ok(Ok(n)) => n as i64,
@@ -434,6 +448,17 @@ pub unsafe extern "C" fn mpv_net_abr_read(
     buf: *mut u8,
     len: usize,
 ) -> i64 {
+    mpv_net_abr_read_interruptible(s, buf, len, None, std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mpv_net_abr_read_interruptible(
+    s: *mut MpvNetAbrStream,
+    buf: *mut u8,
+    len: usize,
+    interrupt: MpvNetReadInterrupt,
+    ctx: *mut c_void,
+) -> i64 {
     if s.is_null() || buf.is_null() {
         return -1;
     }
@@ -442,7 +467,8 @@ pub unsafe extern "C" fn mpv_net_abr_read(
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let slice = std::slice::from_raw_parts_mut(buf, len);
-        (&*s).inner.read(slice)
+        let check = interrupt.map(|callback| move || callback(ctx));
+        (&*s).inner.read_interruptible(slice, check.as_ref().map(|f| f as &dyn Fn() -> bool))
     })) {
         Ok(Ok(n)) => n as i64,
         Ok(Err(e)) => {

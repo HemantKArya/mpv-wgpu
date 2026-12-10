@@ -1,4 +1,4 @@
-project('mpv',
+project('mpvx',
         'c',
         license: ['GPL2+', 'LGPL2.1+'],
         license_files: ['LICENSE.GPL', 'LICENSE.LGPL', 'Copyright'],
@@ -27,77 +27,12 @@ libavutil = dependency('libavutil', version: '>= 58.29.100')
 libswresample = dependency('libswresample', version: '>= 4.12.100')
 libswscale = dependency('libswscale', version: '>= 7.5.100')
 
+libplacebo = dependency('libplacebo', version: '>=7.387.0',
+                default_options: ['default_library=static', 'demos=false'])
+
 libass = dependency('libass', version: '>= 0.12.2')
 
-cargo = find_program('cargo', required: true)
-rust_target = get_option('rust-target')
-workspace_root = join_paths(source_root, '..')
-mpv_wgpu_dir = join_paths(workspace_root, 'mpv-wgpu')
-mpv_wgpu_hdr = custom_target('mpv-wgpu-build',
-    output: ['mpv_wgpu.h', 'mpv_net.h', 'mpv_audio.h', 'mpv_parse.h', 'mpv_cache.h', 'mpv_ipc.h'],
-    build_by_default: true,
-    build_always_stale: true,
-    console: true,
-    command: [
-        python, '-c',
-        'import os, shutil, subprocess, sys; d = sys.argv[1]; root = os.path.normpath(os.path.join(d, "..")); target = sys.argv[8]; cmd = ["cargo", "build", "--release", "--manifest-path", os.path.join(d, "Cargo.toml")]; (cmd.extend(["--target", target]) if target else None); env = os.environ.copy(); env.pop("CARGO_BUILD_TARGET", None); subprocess.check_call(cmd, env=env); shutil.copy2(os.path.join(d, "include", "mpv_wgpu.h"), sys.argv[2]); shutil.copy2(os.path.join(root, "mpv-net", "include", "mpv_net.h"), sys.argv[3]); shutil.copy2(os.path.join(root, "mpv-audio", "include", "mpv_audio.h"), sys.argv[4]); shutil.copy2(os.path.join(root, "mpv-parse", "include", "mpv_parse.h"), sys.argv[5]); shutil.copy2(os.path.join(root, "mpv-cache", "include", "mpv_cache.h"), sys.argv[6]); shutil.copy2(os.path.join(root, "mpv-ipc", "include", "mpv_ipc.h"), sys.argv[7])',
-        mpv_wgpu_dir, '@OUTPUT0@', '@OUTPUT1@', '@OUTPUT2@', '@OUTPUT3@', '@OUTPUT4@', '@OUTPUT5@', rust_target,
-    ],
-)
-
-cc_wgpu = meson.get_compiler('c')
-wgpu_sys_libs = []
-wgpu_sys_deps = []
-wgpu_undef_args = []
-if host_machine.system() == 'windows'
-    foreach wlib : ['d3d12', 'dxgi', 'd3dcompiler', 'opengl32', 'ws2_32', 'userenv',
-                    'bcrypt', 'ntdll', 'advapi32', 'crypt32', 'secur32', 'ncrypt',
-                    'iphlpapi', 'ole32', 'oleaut32', 'gdi32', 'user32', 'shell32',
-                    'synchronization', 'dbghelp']
-        wdep = cc_wgpu.find_library(wlib, required: false)
-        if wdep.found()
-            wgpu_sys_deps += wdep
-        endif
-    endforeach
-    if cc_wgpu.get_id() != 'msvc'
-        wgpu_undef_args += [
-            '-Wl,-u,mpv_net_version',
-            '-Wl,-u,mpv_wgpu_version',
-            '-Wl,-u,mpv_wgpu_create',
-            '-Wl,-u,mpv_wgpu_destroy',
-            '-Wl,-u,mpv_wgpu_render',
-        ]
-    endif
-elif host_machine.system() == 'darwin'
-    wgpu_sys_libs += ['-framework', 'Metal', '-framework', 'QuartzCore',
-                      '-framework', 'CoreFoundation', '-framework', 'Foundation',
-                      '-framework', 'CoreGraphics', '-framework', 'Security']
-elif host_machine.system() == 'android'
-    wgpu_sys_libs += ['-llog', '-landroid', '-ldl', '-lm']
-else
-    wgpu_sys_libs += ['-ldl', '-lpthread', '-lm']
-endif
-
-wgpu_lib_name = 'libmpv_wgpu.a'
-if host_machine.system() == 'windows' and cc_wgpu.get_id() == 'msvc'
-    wgpu_lib_name = 'mpv_wgpu.lib'
-endif
-
-workspace_target_dir = join_paths(workspace_root, 'target')
-if rust_target != ''
-    wgpu_staticlib_path = join_paths(workspace_target_dir, rust_target, 'release', wgpu_lib_name)
-else
-    wgpu_staticlib_path = join_paths(workspace_target_dir, 'release', wgpu_lib_name)
-endif
-
-wgpu_gc_args = cc_wgpu.get_supported_link_arguments(['-Wl,--gc-sections', '-Wl,-dead_strip'])
-
-wgpu_dep = declare_dependency(
-    sources: mpv_wgpu_hdr,
-    include_directories: include_directories('video/compat'),
-    dependencies: wgpu_sys_deps,
-    link_args: wgpu_undef_args + [wgpu_staticlib_path] + wgpu_sys_libs + wgpu_gc_args,
-)
+subdir('rust')
 
 # the dependency order of libass -> ffmpeg is necessary due to
 # static linking symbol resolution between fontconfig and MinGW
@@ -106,9 +41,10 @@ dependencies = [libass,
                 libavfilter,
                 libavformat,
                 libavutil,
+                libplacebo,
                 libswresample,
                 libswscale,
-                wgpu_dep]
+                rust_dep]
 
 # Keeps track of all enabled/disabled features
 features = {
@@ -116,7 +52,7 @@ features = {
     'ffmpeg': true,
     'gpl': get_option('gpl'),
     'libass': true,
-    'wgpu': true,
+    'libplacebo': true,
 }
 
 
@@ -162,6 +98,7 @@ sources = files(
     'demux/codec_tags.c',
     'demux/cue.c',
     'demux/cache.c',
+    'demux/avio_crypto.c',
     'demux/demux.c',
     'demux/demux_cue.c',
     'demux/demux_disc.c',
@@ -259,12 +196,12 @@ sources = files(
     'stream/cookies.c',
     'stream/network.c',
     'stream/stream.c',
+    'stream/stream_fasthttp.c',
     'stream/stream_aes_ctr.c',
     'stream/stream_avdevice.c',
     'stream/stream_cb.c',
     'stream/stream_concat.c',
     'stream/stream_edl.c',
-    'stream/stream_fasthttp.c',
     'stream/stream_file.c',
     'stream/stream_lavf.c',
     'stream/stream_memory.c',
@@ -279,8 +216,8 @@ sources = files(
     'sub/ass_mp.c',
     'sub/dec_sub.c',
     'sub/draw_bmp.c',
-    'sub/filter_regex.c',
     'sub/filter_sdh.c',
+    'sub/filter_regex.c',
     'sub/img_convert.c',
     'sub/lavc_conv.c',
     'sub/osd.c',
@@ -290,7 +227,6 @@ sources = files(
     'sub/sd_lavc.c',
 
     ## Video
-    'video/compat/colorspace.c',
     'video/csputils.c',
     'video/decode/vd_lavc.c',
     'video/filter/refqueue.c',
@@ -305,19 +241,43 @@ sources = files(
     'video/mp_image_pool.c',
     'video/out/aspect.c',
     'video/out/bitmap_packer.c',
+    'video/out/dither.c',
     'video/out/dr_helper.c',
+    'video/out/filter_kernels.c',
+    'video/out/terminal_swapchain.c',
+    'video/out/gpu/context.c',
+    'video/out/gpu/error_diffusion.c',
+    'video/out/gpu/hwdec.c',
+    'video/out/gpu/lcms.c',
+    'video/out/gpu/libmpv_gpu.c',
+    'video/out/gpu/osd.c',
+    'video/out/gpu/ra.c',
+    'video/out/gpu/shader_cache.c',
+    'video/out/gpu/spirv.c',
+    'video/out/gpu/user_shaders.c',
+    'video/out/gpu/utils.c',
+    'video/out/gpu/video.c',
+    'video/out/gpu/video_shaders.c',
     'video/out/libmpv_sw.c',
     'video/out/vo.c',
+    'video/out/vo_gpu.c',
     'video/out/vo_image.c',
     'video/out/vo_lavc.c',
     'video/out/vo_libmpv.c',
     'video/out/vo_null.c',
-    'video/out/vo_wgpu.c',
-    'video/out/wgpu/context_platform.c',
-    'video/out/wgpu/libmpv_wgpu.c',
+    'video/out/vo_tct.c',
+    'video/out/vo_kitty.c',
     'video/out/win_state.c',
     'video/repack.c',
     'video/sws_utils.c',
+
+    ## libplacebo
+    'video/out/placebo/ra_pl.c',
+    'video/out/placebo/utils.c',
+    'video/out/vo_gpu_next.c',
+    'video/out/gpu_next/context.c',
+    'video/out/gpu_next/libmpv_gpu_next.c',
+    'video/out/gpu_next/video.c',
 
     ## osdep
     'osdep/io.c',
@@ -548,7 +508,8 @@ if features['android']
     dependencies += cc.find_library('android')
     sources += files('misc/jni.c',
                      'osdep/android/strnlen.c',
-                     'video/out/android_common.c')
+                     'video/out/android_common.c',
+                     'video/out/vo_mediacodec_embed.c')
 endif
 
 uwp_opt = get_option('uwp').require(
@@ -683,7 +644,12 @@ if darwin
     subdir(join_paths('TOOLS', 'osxbundle'))
 endif
 
-sources += files('demux/avio_crypto.c')
+libcurl = dependency('libcurl', version: '>= 7.88.0', required: get_option('libcurl'))
+features += {'libcurl': libcurl.found()}
+if features['libcurl']
+    dependencies += [libcurl]
+    sources += files('stream/stream_curl.c')
+endif
 
 cdda_opt = get_option('cdda').require(
     get_option('gpl'),
@@ -1018,16 +984,105 @@ if features['wasapi']
 endif
 
 
-# video output dependencies (wgpu handles all GPU backends uniformly)
+# video output dependencies
+caca_opt = get_option('caca').require(
+    get_option('gpl'),
+    error_message: 'the build is not GPL!',
+)
+caca = dependency('caca', version: '>= 0.99.beta18', required: caca_opt)
+features += {'caca': caca.found()}
+if features['caca']
+    dependencies += caca
+    sources += files('video/out/vo_caca.c')
+endif
+
+direct3d_opt = get_option('direct3d').require(
+    get_option('gpl') and features['win32-desktop'],
+    error_message: 'the build is not GPL or this is not a win32 desktop!',
+)
+direct3d = cc.has_header('d3d9.h', required: direct3d_opt)
+features += {'direct3d': direct3d}
+if features['direct3d']
+    sources += files('video/out/vo_direct3d.c')
+endif
+
+drm = dependency('libdrm', version: '>= 2.4.114', required: get_option('drm'))
+libdisplay_info = dependency('libdisplay-info', version: '>= 0.1.1', required: get_option('drm'))
+features += {'drm': drm.found() and libdisplay_info.found() and
+             (features['vt.h'] or features['consio.h'] or features['wsdisplay-usl-io.h'])}
+if features['drm']
+    dependencies += [drm, libdisplay_info]
+    sources += files('video/drmprime.c',
+                     'video/out/drm_atomic.c',
+                     'video/out/drm_common.c',
+                     'video/out/drm_prime.c',
+                     'video/out/hwdec/hwdec_drmprime.c',
+                     'video/out/hwdec/hwdec_drmprime_overlay.c',
+                     'video/out/vo_drm.c')
+endif
+
+gbm_opt = get_option('gbm').require(
+    features['drm'],
+    error_message: 'drm was not found!'
+)
+gbm = dependency('gbm', version: '>= 21.3.0', required: gbm_opt)
+features += {'gbm': gbm.found()}
+if features['gbm']
+    dependencies += gbm
+endif
+
 jpeg = dependency('libjpeg', required: get_option('jpeg'))
 features += {'jpeg': jpeg.found()}
 if features['jpeg']
     dependencies += jpeg
 endif
 
+sdl2_video = get_option('sdl2-video').require(
+    sdl2.found(),
+    error_message: 'sdl2 was not found!',
+)
+features += {'sdl2-video': sdl2_video.allowed()}
+if features['sdl2-video']
+    sources += files('video/out/vo_sdl.c')
+    dependencies += sdl2
+endif
+
+shaderc = dependency('shaderc', required:
+    get_option('shaderc').require(features['win32-desktop']))
+features += {'shaderc': shaderc.found()}
+if features['shaderc']
+    dependencies += shaderc
+    sources += files('video/out/gpu/spirv_shaderc.c')
+endif
+
+sixel = dependency('libsixel', version: '>= 1.5', required: get_option('sixel'))
+features += {'sixel': sixel.found()}
+if features['sixel']
+    dependencies += sixel
+    sources += files('video/out/vo_sixel.c')
+endif
+
 features += {'posix-shm': false}
 if features['posix']
     features += {'posix-shm': cc.has_function('shm_open', prefix: '#include <sys/mman.h>')}
+endif
+
+spirv_cross = dependency('spirv-cross-c-shared', required:
+    get_option('spirv-cross').require(features['win32-desktop']))
+features += {'spirv-cross': spirv_cross.found()}
+if features['spirv-cross']
+    dependencies += spirv_cross
+endif
+
+d3d11 = get_option('d3d11').require(
+    features['win32-desktop'] and features['shaderc'] and features['spirv-cross'],
+    error_message: 'Either is not a win32 desktop or shaderc nor spirv-cross were found!',
+)
+features += {'d3d11': d3d11.allowed()}
+if features['d3d11']
+    sources += files('video/out/d3d11/context.c',
+                     'video/out/d3d11/ra_d3d11.c',
+                     'video/out/d3d11/libmpv_d3d11.c')
 endif
 
 wayland = {
@@ -1057,6 +1112,27 @@ if features['wayland'] and features['wayland-protocols-1-39']
     sources += files('player/clipboard/clipboard-wayland.c')
 endif
 
+features += {'memfd-create': false}
+if features['wayland']
+    features += {'memfd-create': cc.has_function('memfd_create',
+                                                 prefix: '#define _GNU_SOURCE\n#include <sys/mman.h>')}
+endif
+if features['wayland'] and features['memfd-create']
+    sources += files('video/out/vo_wlshm.c')
+endif
+
+dmabuf_wayland = get_option('dmabuf-wayland').require(
+    features['memfd-create'] and features['wayland'],
+    error_message: 'memfd-create or wayland was not found!',
+)
+features += {'dmabuf-wayland': dmabuf_wayland.allowed()}
+if features['dmabuf-wayland']
+    sources += files('video/out/vo_dmabuf_wayland.c')
+    sources += files('video/out/hwdec/dmabuf_interop_wl.c')
+    sources += files('video/out/wldmabuf/context_wldmabuf.c')
+    sources += files('video/out/wldmabuf/ra_wldmabuf.c')
+endif
+
 x11_opt = get_option('x11').require(
     get_option('gpl'),
     error_message: 'the build is not GPL!',
@@ -1079,29 +1155,287 @@ features += {'x11': x11_deps}
 
 if features['x11']
     dependencies += x11['deps']
-    sources += files('video/out/x11_common.c')
+    sources += files('video/out/vo_x11.c',
+                     'video/out/x11_common.c')
 endif
 
-if features['wayland'] or features['x11']
-    sources += files('video/out/present_sync.c')
+xv_opt = get_option('xv').require(
+    features['x11'],
+    error_message: 'x11 could not be found!',
+)
+xv = dependency('xv', required: xv_opt)
+features += {'xv': xv.found()}
+if features['xv']
+    dependencies += xv
+    sources += files('video/out/vo_xv.c')
 endif
 
-features += {'hwcontext-drm': cc.has_header('libavutil/hwcontext_drm.h', dependencies: libavutil)}
+if features['wayland'] or features['x11'] or features['drm']
+    sources += ('video/out/present_sync.c')
+endif
 
-# hwaccel (FFmpeg copy-back & native frame handles)
+
+# OpenGL feature checking
+gl_allowed = get_option('gl').allowed()
+features += {'gl': false}
+
+GL = dependency('', required: false)
+if darwin
+    GL = dependency('appleframeworks', modules: 'OpenGL', required: get_option('gl-cocoa'))
+elif features['win32-desktop']
+    GL = dependency('GL', required: get_option('gl-win32'))
+elif features['x11']
+    GL = dependency('GL', required: get_option('gl-x11'))
+endif
+
+gl_cocoa = get_option('gl-cocoa').require(
+    features['cocoa'] and GL.found() and gl_allowed,
+    error_message: 'cocoa and GL were not found!',
+)
+features += {'gl-cocoa': gl_cocoa.allowed()}
+if features['gl-cocoa']
+    dependencies += GL
+    features += {'gl': true}
+endif
+
+gl_win32 = get_option('gl-win32').require(
+    GL.found() and gl_allowed and features['win32-desktop'],
+    error_message: 'GL and win32 desktop were not found!',
+)
+features += {'gl-win32': gl_win32.allowed()}
+if features['gl-win32']
+    dependencies += GL
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_win.c')
+endif
+
+gl_x11 = get_option('gl-x11').require(
+    GL.found() and gl_allowed and features['x11'],
+    error_message: 'GL and x11 were not found!',
+)
+features += {'gl-x11': gl_x11.allowed()}
+if features['gl-x11']
+    dependencies += GL
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_glx.c')
+endif
+
+gl_dxinterop = get_option('gl-dxinterop').require(
+    features['gl-win32'] and
+        cc.has_header_symbol('GL/wglext.h', 'WGL_ACCESS_READ_ONLY_NV',
+                             prefix: '#include <GL/gl.h>') and
+        cc.has_header_symbol('d3d9.h', 'IDirect3D9Ex'),
+    error_message: 'gl-dxinterop could not be found!',
+)
+features += {'gl-dxinterop': gl_dxinterop.allowed()}
+if features['gl-dxinterop']
+    sources += files('video/out/opengl/context_dxinterop.c')
+endif
+
+egl_angle = get_option('egl-angle').require(
+    features['gl-win32'] and
+        cc.has_header_symbol('EGL/eglext.h',
+                             'EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE',
+                             prefix: '#include <EGL/egl.h>') and
+        cc.has_header_symbol('EGL/eglext_angle.h',
+                             'PFNEGLCREATEDEVICEANGLEPROC',
+                             # TODO: change to list when meson 1.0.0 is required
+                             prefix: '#include <EGL/egl.h>\n#include <EGL/eglext.h>'),
+    error_message: 'egl-angle could not be found!',
+)
+features += {'egl-angle': egl_angle.allowed()}
+if features['egl-angle']
+    sources += files('video/out/opengl/angle_dynamic.c')
+endif
+
+egl_dep = cc.find_library('EGL', required:
+    get_option('egl-angle-lib').require(features['egl-angle']))
+egl_angle_lib = get_option('egl-angle-lib').require(
+    egl_dep.found() and cc.has_function('eglCreateWindowSurface',
+                                               dependencies: egl_dep,
+                                               prefix: '#include <EGL/egl.h>'),
+    error_message: 'egl-angle-lib could not be found!',
+)
+features += {'egl-angle-lib': egl_angle_lib.allowed()}
+if features['egl-angle-lib']
+    dependencies += egl_dep
+endif
+
+egl_angle_win32 = get_option('egl-angle-win32').require(
+    features['egl-angle'] and features['win32-desktop'],
+    error_message: 'either this is not a win32 desktop or egl-angle was not found!',
+)
+features += {'egl-angle-win32': egl_angle_win32.allowed()}
+if features['egl-angle-win32']
+    sources += files('video/out/opengl/context_angle.c')
+endif
+
+egl = dependency('egl', version: '>= 1.4.0', required: get_option('egl'))
+features += {'egl': egl.found() and gl_allowed}
+if features['egl']
+    dependencies += egl
+endif
+
+egl_android_opt = get_option('egl-android').require(
+    features['android'] and gl_allowed,
+    error_message: 'the OS is not android!',
+)
+egl_android = cc.find_library('EGL', required: egl_android_opt)
+features += {'egl-android': egl_android.found()}
+if features['egl-android']
+    dependencies += egl_android
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_android.c')
+endif
+
+egl_drm = get_option('egl-drm').require(
+    features['drm'] and features['egl'] and features['gbm'] and gl_allowed,
+    error_message: 'either drm, egl, or gbm could not be found!',
+)
+features += {'egl-drm': egl_drm.allowed()}
+if features['egl-drm']
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_drm_egl.c')
+endif
+
+egl_wayland_opt = get_option('egl-wayland').require(
+    features['egl'] and features['wayland'] and gl_allowed,
+    error_message: 'either egl or wayland could not be found!',
+)
+egl_wayland = dependency('wayland-egl', version: '>= 9.0.0', required: egl_wayland_opt)
+features += {'egl-wayland': egl_wayland.found()}
+if features['egl-wayland']
+    dependencies += egl_wayland
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_wayland.c')
+endif
+
+egl_x11 = get_option('egl-x11').require(
+    features['egl'] and gl_allowed and features['x11'],
+    error_message: 'either egl or x11 could not be found!',
+)
+features += {'egl-x11': egl_x11.allowed()}
+if features['egl-x11']
+    features += {'gl': true}
+    sources += files('video/out/opengl/context_x11egl.c')
+endif
+
+plain_gl = get_option('plain-gl').require(
+    gl_allowed,
+    error_message: 'gl was not enabled!',
+)
+if plain_gl.allowed()
+    features += {'gl': true}
+endif
+
+if features['egl'] or features['egl-android'] or features['egl-angle-win32']
+    sources += files('video/out/opengl/egl_helpers.c')
+endif
+
+if features['gl'] and features['egl']
+    sources += files('video/filter/vf_gpu_egl.c')
+endif
+
+if features['gl']
+    sources += files('video/out/opengl/common.c',
+                     'video/out/opengl/context.c',
+                     'video/out/opengl/formats.c',
+                     'video/out/opengl/libmpv_gl.c',
+                     'video/out/opengl/ra_gl.c',
+                     'video/out/opengl/utils.c')
+elif not features['gl'] and get_option('gl').enabled()
+    error('gl enabled but no OpenGL video output could be found!')
+endif
+
+
+# vulkan
+vulkan_opt = get_option('vulkan').require(
+    libplacebo.get_variable('pl_has_vulkan', default_value: '0') == '1',
+    error_message: 'libplacebo compiled without vulkan support!',
+)
+# libplacebo/ffmpeg public headers depend on Vulkan 1.3
+vulkan = dependency('vulkan', version: '>= 1.4.309', required: vulkan_opt)
+features += {'vulkan': vulkan.found() and (vulkan.type_name() == 'internal' or
+                       cc.has_header_symbol('vulkan/vulkan_core.h',
+                                            'VK_VERSION_1_3',
+                                            dependencies: vulkan))}
+if features['vulkan']
+    dependencies += vulkan
+    sources += files('video/out/hwdec/hwdec_vulkan.c',
+                     'video/out/vulkan/context.c',
+                     'video/out/vulkan/utils.c',
+                     'video/filter/vf_gpu_vulkan.c')
+endif
+
+if features['vulkan'] and features['android']
+    sources += files('video/out/vulkan/context_android.c')
+endif
+
+if features['vulkan'] and features['wayland']
+    sources += files('video/out/vulkan/context_wayland.c')
+endif
+
+if features['vulkan'] and features['win32-desktop']
+    sources += files('video/out/vulkan/context_win.c')
+endif
+
+if features['vulkan'] and features['x11']
+     sources += files('video/out/vulkan/context_xlib.c')
+endif
+
+features += {'vk-khr-display': vulkan.type_name() == 'internal' or
+                               cc.has_function('vkCreateDisplayPlaneSurfaceKHR', prefix: '#include <vulkan/vulkan_core.h>',
+                                               dependencies: [vulkan])}
+if features['vk-khr-display']
+    sources += files('video/out/vulkan/context_display.c')
+endif
+
+if features['vulkan'] or (features['gl'] and features['egl'])
+    sources += files('video/filter/vf_gpu.c')
+endif
+
+if features['d3d11'] or features['egl-angle-win32'] or (features['vulkan'] and win32)
+    sources += files('video/out/gpu/d3d11_helpers.c')
+    features += {'dxgi-debug-d3d11': cc.has_header_symbol('d3d11sdklayers.h', 'DXGI_DEBUG_D3D11')}
+endif
+
+# hwaccel
+ffnvcodec = dependency('ffnvcodec', version: '>= 11.1.5.1', required: false)
+features += {'ffnvcodec': ffnvcodec.found()}
+if features['ffnvcodec']
+    dependencies += ffnvcodec
+    sources += files('video/cuda.c')
+endif
+
 cuda_hwaccel = get_option('cuda-hwaccel').require(
-    cc.has_header('libavutil/hwcontext_cuda.h', dependencies: libavutil),
-    error_message: 'libavutil/hwcontext_cuda.h was not found!',
+    features['ffnvcodec'],
+    error_message: 'ffnvcodec was not found!',
 )
 features += {'cuda-hwaccel': cuda_hwaccel.allowed()}
 if features['cuda-hwaccel']
-    sources += files('video/cuda.c')
+    sources += files('video/out/hwdec/hwdec_cuda.c')
+endif
+
+cuda_interop = get_option('cuda-interop').require(
+    features['cuda-hwaccel'] and (features['gl'] or features['vulkan']),
+    error_message: 'cuda-hwaccel and either gl or vulkan were not found!',
+)
+features += {'cuda-interop': cuda_interop.allowed()}
+if features['cuda-interop'] and features['gl']
+    sources += files('video/out/hwdec/hwdec_cuda_gl.c')
+endif
+if features['cuda-interop'] and features['vulkan']
+    sources += files('video/out/hwdec/hwdec_cuda_vk.c')
 endif
 
 android_media_ndk = get_option('android-media-ndk').require(
     features['android'] and cc.has_header_symbol('media/NdkImageReader.h', 'AIMAGE_FORMAT_PRIVATE')
 )
 features += {'android-media-ndk': android_media_ndk.allowed()}
+if features['android-media-ndk']
+    # header only, library is dynamically loaded
+    sources += files('video/out/hwdec/hwdec_aimagereader.c')
+endif
 
 d3d_hwaccel = get_option('d3d-hwaccel').require(
     win32,
@@ -1109,7 +1443,22 @@ d3d_hwaccel = get_option('d3d-hwaccel').require(
 )
 features += {'d3d-hwaccel': d3d_hwaccel.allowed()}
 if features['d3d-hwaccel']
-    sources += files('video/d3d.c')
+    sources += files('video/d3d.c',
+                     'video/filter/vf_d3d11vpp.c')
+endif
+
+amf = cc.has_header('AMF/core/Factory.h', required:
+    get_option('amf').require(features['d3d-hwaccel']))
+features += {'amf': amf}
+if features['amf']
+    sources += files('video/filter/vf_amf.c')
+endif
+
+if features['d3d-hwaccel'] and features['egl-angle']
+    sources += files('video/out/opengl/hwdec_d3d11egl.c')
+endif
+if features['d3d-hwaccel'] and features['d3d11']
+    sources += files('video/out/d3d11/hwdec_d3d11va.c')
 endif
 
 d3d9_hwaccel = get_option('d3d9-hwaccel').require(
@@ -1117,6 +1466,121 @@ d3d9_hwaccel = get_option('d3d9-hwaccel').require(
     error_message: 'd3d-hwaccel was not found!',
 )
 features += {'d3d9-hwaccel': d3d9_hwaccel.allowed()}
+if features['d3d9-hwaccel'] and features['egl-angle']
+    sources += files('video/out/opengl/hwdec_dxva2egl.c')
+endif
+if features['d3d9-hwaccel'] and features['d3d11']
+    sources += files('video/out/d3d11/hwdec_dxva2dxgi.c')
+endif
+
+gl_dxinterop_d3d9 = get_option('gl-dxinterop-d3d9').require(
+    features['gl-dxinterop'] and features['d3d9-hwaccel'],
+    error_message: 'gl-dxinterop and d3d9-hwaccel were not found!',
+)
+features += {'gl-dxinterop-d3d9': gl_dxinterop_d3d9.allowed()}
+if features['gl-dxinterop-d3d9']
+    sources += files('video/out/opengl/hwdec_dxva2gldx.c')
+endif
+
+# this is an arbitrary GLES 3.x symbol
+ios_gl = cc.has_header_symbol('OpenGLES/ES3/glext.h', 'GL_RGB32F', required:
+    get_option('ios-gl').require(darwin))
+features += {'ios-gl': ios_gl}
+if features['ios-gl']
+    sources += files('video/out/hwdec/hwdec_ios_gl.m')
+endif
+
+libva = dependency('libva', version: '>= 1.1.0', required: get_option('vaapi'))
+
+vaapi_drm = dependency('libva-drm', version: '>= 1.1.0', required:
+    get_option('vaapi-drm').require(libva.found() and features['drm']))
+features += {'vaapi-drm': vaapi_drm.found()}
+if features['vaapi-drm']
+    dependencies += vaapi_drm
+endif
+
+vaapi_wayland = dependency('libva-wayland', version: '>= 1.1.0', required:
+    get_option('vaapi-wayland').require(libva.found() and features['wayland']))
+features += {'vaapi-wayland': vaapi_wayland.found()}
+if features['vaapi-wayland']
+    dependencies += vaapi_wayland
+endif
+
+vaapi_x11 = dependency('libva-x11', version: '>= 1.1.0', required:
+    get_option('vaapi-x11').require(libva.found() and features['x11']))
+features += {'vaapi-x11': vaapi_x11.found()}
+if features['vaapi-x11']
+    dependencies += vaapi_x11
+    sources += files('video/out/vo_vaapi.c')
+endif
+
+vaapi_win32 = dependency('libva-win32', required:
+    get_option('vaapi-win32').require(libva.found() and win32))
+features += {'vaapi-win32': vaapi_win32.found()}
+if features['vaapi-win32']
+    dependencies += vaapi_win32
+endif
+
+vaapi = get_option('vaapi').require(libva.found() and (features['vaapi-drm'] or
+                                    features['vaapi-wayland'] or features['vaapi-x11'] or
+                                    features['vaapi-win32']))
+features += {'vaapi': vaapi.allowed()}
+
+if features['vaapi']
+    dependencies += libva
+    sources += files('video/filter/vf_vavpp.c',
+                     'video/vaapi.c',
+                     'video/out/hwdec/hwdec_vaapi.c',
+                     'video/out/hwdec/dmabuf_interop_pl.c')
+endif
+
+features += {'dmabuf-interop-gl': features['egl'] and drm.found()}
+if features['dmabuf-interop-gl']
+    dependencies += drm.partial_dependency(includes: true, compile_args: true)
+    sources += files('video/out/hwdec/dmabuf_interop_gl.c')
+endif
+
+vdpau_opt = get_option('vdpau').require(
+    features['x11'],
+    error_message: 'x11 was not found!',
+)
+vdpau = dependency('vdpau', version: '>= 0.2', required: vdpau_opt)
+features += {'vdpau': vdpau.found()}
+if features['vdpau']
+    dependencies += vdpau
+    sources += files('video/filter/vf_vdpaupp.c',
+                     'video/out/vo_vdpau.c',
+                     'video/vdpau.c',
+                     'video/vdpau_mixer.c')
+endif
+
+features += {'vdpau-gl-x11': features['vdpau'] and gl_x11.allowed()}
+if features['vdpau'] and features['vdpau-gl-x11']
+    sources += files('video/out/opengl/hwdec_vdpau.c')
+endif
+
+videotoolbox_gl = get_option('videotoolbox-gl').require(
+    features['gl-cocoa'] or features['ios-gl'],
+    error_message: 'gl-cocoa nor ios-gl could be found!',
+)
+features += {'videotoolbox-gl': videotoolbox_gl.allowed()}
+corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
+    get_option('videotoolbox-pl').require(darwin))
+videotoolbox_pl = get_option('videotoolbox-pl').require(
+    features['vulkan'] and corevideo.found(),
+    error_message: 'vulkan or CV metal support could be found!',
+)
+features += {'videotoolbox-pl': videotoolbox_pl.allowed()}
+if features['videotoolbox-gl'] or features['videotoolbox-pl'] or features['ios-gl']
+    sources += files('video/out/hwdec/hwdec_vt.c')
+endif
+if features['videotoolbox-gl']
+    sources += files('video/out/hwdec/hwdec_mac_gl.c')
+endif
+if features['videotoolbox-pl']
+    dependencies += corevideo
+    sources += files('video/out/hwdec/hwdec_vt_pl.m')
+endif
 
 
 # macOS features
@@ -1224,10 +1688,20 @@ macos_12_features = get_option('macos-12-features').require(
 )
 features += {'macos-12-features': macos_12_features.allowed()}
 
-if features['cocoa'] and features['swift']
+macos_cocoa_cb = get_option('macos-cocoa-cb').require(
+    features['cocoa'] and features['gl-cocoa'] and features['swift'],
+    error_message: 'Either cocoa, gl-cocoa or swift could not be found!',
+)
+features += {'macos-cocoa-cb': macos_cocoa_cb.allowed()}
+if features['macos-cocoa-cb']
+    swift_sources += files('osdep/mac/libmpv_helper.swift',
+                           'video/out/cocoa_cb_common.swift',
+                           'video/out/mac/gl_layer.swift')
+endif
+if features['cocoa'] and features['vulkan'] and features['swift']
     swift_sources += files('video/out/mac_common.swift',
                            'video/out/mac/metal_layer.swift')
-    sources += files('video/out/wgpu/context_mac.m')
+    sources += files('video/out/vulkan/context_mac.m')
 endif
 
 macos_media_player = get_option('macos-media-player').require(
@@ -1374,9 +1848,21 @@ major = client_h_define.split('|')[0].split('<<')[0].strip('() ')
 minor = client_h_define.split('|')[1].strip('() ')
 client_api_version = major + '.' + minor + '.0'
 
+net_exports = {}
+if win32 and get_option('default_library') != 'static'
+    net_exports = {'vs_module_defs': files('rust/net-exports.def')[0]}
+endif
+
+libmpv_link_args = cc.get_supported_link_arguments(['-Wl,-Bsymbolic'])
+if features['android']
+    # Attach these flags to the target so they apply to both C and C++ linkers.
+    libmpv_link_args += ['-Wl,-z,max-page-size=16384', '-Wl,-u,av_jni_set_java_vm']
+endif
+
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',
+                 kwargs: net_exports,
                  include_directories: incdir_public,
-                 link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),
+                 link_args: libmpv_link_args,
                  version: client_api_version, install: get_option('libmpv'),
                  build_by_default: get_option('libmpv'))
 
@@ -1387,9 +1873,10 @@ if get_option('libmpv')
                  description: 'mpv media player client library')
 
     headers = ['include/mpv/client.h', 'include/mpv/render.h',
-               'include/mpv/render_wgpu.h',
+               'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
                'include/mpv/stream_cb.h']
     install_headers(headers, subdir: 'mpv')
+    install_headers(source_root / '..' / 'mpv-net' / 'include' / 'mpv_net.h', subdir: 'mpv')
 
     # Allow projects to build with libmpv by cloning into ./subprojects/mpv
     libmpv_dep = declare_dependency(include_directories: incdir_public, link_with: libmpv)
@@ -1482,15 +1969,19 @@ if get_option('fuzzers')
     subdir('fuzzers')
 endif
 
-if features['sdl2-audio'] or features['sdl2-gamepad']
+if features['sdl2-audio'] or features['sdl2-gamepad'] or features['sdl2-video']
     warning('You are building with optional SDL2 support. If you encounter build issues, try disabling it.')
 endif
 
 summary({'cocoa': features['cocoa'] and features['swift'],
+         'curl': features['libcurl'],
+         'd3d11': features['d3d11'],
+         'drm': features['drm'],
          'javascript': features['javascript'],
          'libmpv': get_option('libmpv'),
          'lua': features['lua'],
+         'opengl': features['gl'],
+         'vulkan': features['vulkan'],
          'wayland': features['wayland'],
-         'wgpu': features['wgpu'],
          'x11': features['x11']},
          bool_yn: true)

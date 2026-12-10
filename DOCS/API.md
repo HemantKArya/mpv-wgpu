@@ -1,6 +1,6 @@
-# mpv-wgpu API & Options Reference
+# mpvx API & Options Reference
 
-Reference documentation for all new CLI options, JSON IPC / input commands, runtime properties, `libmpv` wgpu render APIs, and `mpv-net` C FFI functions in **mpv-wgpu**.
+Reference for the mpvx options, commands, runtime properties and networking extensions.
 
 ---
 
@@ -25,9 +25,13 @@ Reference documentation for all new CLI options, JSON IPC / input commands, runt
 
 ### Native HTTP Streaming & ABR (`mpv-net`)
 
+The demuxer packet cache exposes seekable **time** ranges through `demuxer-cache-state.seekable-ranges`. The HTTP cache works in bytes. Its `network-stats.cached-range-start` and `cached-range-end` fields describe one contiguous interval, with an exclusive end. For range-capable HTTP this interval is near the current read position. For sequential HTTP it describes the contiguous data ending at the last downloaded byte. Sparse prefetches elsewhere do not imply those bytes are continuously buffered.
+
+Sequential HTTP applies backpressure when its unread RAM window is full. The disk spool retains consumed data for backward access within its configured budget.
+
 | Option | Aliases | Default | Description |
 |---|---|---|---|
-| `--http-native=<yes\|no>` | `--fast-http` | `yes` | Enables the Rust `mpv-net` parallel HTTP/2+3 streaming backend. |
+| `--http-native=<yes\|no>` | `--fast-http` | `yes` | Enables the Rust `mpv-net` parallel HTTP streaming backend. |
 | `--http-connections=<1..16>` | `--fast-http-connections` | `4` | Concurrent range connections for progressive HTTP(S) downloads. |
 | `--http-chunk-size=<16384..8388608>` | `--fast-http-chunk-size` | `1048576` (`1 MiB`) | Byte-range chunk size per request. |
 | `--http-cache-mb=<4..512>` | `--fast-http-cache-mb` | `16` | In-memory byte-range cache budget for `mpv-net`. |
@@ -44,8 +48,10 @@ Reference documentation for all new CLI options, JSON IPC / input commands, runt
 
 ## 2. Input & JSON IPC Commands
 
-### `seek-preview-show <pts> <x> <y> [<w> [<h>]]`
+### `seek-preview-show <pts> <x> <y> [<w> [<h> [<output>]]]`
 Requests and displays a seek preview thumbnail for timestamp `pts` (seconds) at OSD coordinates `(x, y)` with optional target size `(w, h)`. Coalesces rapid calls (latest-wins) and renders into the reserved internal BGRA OSD slot.
+
+Use `output=frame` with the native libmpv command API to request a preview without displaying an overlay. Observe `seek-preview-serial` and call `seek-preview-frame` for the completed BGRA byte array and its size, stride and timestamp.
 
 ### `seek-preview-hide`
 Cancels any in-flight preview fetch/decode and hides the active seek preview overlay.
@@ -71,15 +77,9 @@ Updates the active `mpv-net` stream URL at runtime (for example, to refresh an e
 
 ---
 
-## 4. `libmpv` `wgpu` Render API (`mpv/include/mpv/render_wgpu.h`)
+## 4. libmpv Render API
 
-Embed `mpv-wgpu`'s GPU pipeline directly into custom host applications via `mpv_render_context_create`:
-
-- **`MPV_RENDER_API_TYPE_WGPU`** (`"wgpu"`): Pass as `MPV_RENDER_PARAM_API_TYPE`.
-- **`mpv_wgpu_init_params`**: Configure `backend` (`0=auto`, `1=vulkan`, `2=metal`, `3=dx12`, `4=gl`), `power_pref`, `surface_kind` (`0=headless`, `1=wayland`, `2=xlib`, `3=win32`, `4=metal`, `5=android`), native `display`/`window`, initial `width`/`height`, `allow_software`, and `hdr_mode`.
-- **`mpv_wgpu_target`**: Pass to `mpv_render_context_render()` with `width`, `height`, and optional `out_rgba` / `out_stride` for CPU readback (or `NULL` to present directly to the configured native surface).
-
----
+Embedding uses upstream libmpv's [render API](../mpv/include/mpv/render.h). Use [OpenGL](../mpv/include/mpv/render_gl.h), [D3D11](../mpv/include/mpv/render_d3d11.h) where supported, or the `sw` software API. Flutter clients can use their normal libmpv texture integration and platform-specific render API.
 
 ## 5. `mpv-net` C FFI (`mpv-net/include/mpv_net.h`)
 
@@ -87,6 +87,7 @@ Key functions exported by the Rust `mpv-net` library:
 
 - **Lifecycle & Errors:** `mpv_net_version()`, `mpv_net_last_error()`
 - **Range-Chunked HTTP Stream (`MpvNetStream`):** `mpv_net_stream_open()`, `mpv_net_stream_read()`, `mpv_net_stream_seek()`, `mpv_net_stream_size()`, `mpv_net_stream_is_seekable()`, `mpv_net_stream_cached_range()`, `mpv_net_stream_update_url()`, `mpv_net_stream_mime_type()`, `mpv_net_stream_cancel()`, `mpv_net_stream_stats()`, `mpv_net_stream_close()`
+- **Interruptible reads** use `mpv_net_stream_read_interruptible()` or `mpv_net_abr_read_interruptible()`. The callback runs on the caller's reading thread. An interruption leaves the stream open and may return bytes already copied.
 - **Pooled Cancellation-Aware Fetch:**
   - `mpv_net_fetch_bytes(opts, range_start, range_end, max_bytes, cancel_flag, out_data, out_len)` — executes a pooled HTTP(S) GET (or `Range` GET with `Accept-Encoding: identity`) honoring all `MpvNetOpenOpts` proxy/`no_proxy`/`proxy_http1_only`/TLS settings and polling `*cancel_flag != 0` between chunks.
   - `mpv_net_free_bytes(data, len)` — frees buffers returned by `mpv_net_fetch_bytes`.

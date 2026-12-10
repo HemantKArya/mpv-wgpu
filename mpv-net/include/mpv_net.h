@@ -81,9 +81,15 @@ typedef enum MpvNetAbrMode {
 const char *mpv_net_version(void);
 const char *mpv_net_last_error(void);
 
+/* Called on the thread reading the stream. Returning true interrupts only the
+ * current read. Already copied bytes may be returned before the interruption. */
+typedef bool (*MpvNetReadInterrupt)(void *ctx);
+
 /* Progressive / Range-chunked fast HTTP(S) stream */
 MpvNetStream *mpv_net_stream_open(const MpvNetOpenOpts *opts);
 int64_t mpv_net_stream_read(MpvNetStream *s, uint8_t *buf, size_t len);
+int64_t mpv_net_stream_read_interruptible(MpvNetStream *s, uint8_t *buf, size_t len,
+                                       MpvNetReadInterrupt interrupt, void *ctx);
 int64_t mpv_net_stream_seek(MpvNetStream *s, uint64_t pos);
 int64_t mpv_net_stream_size(const MpvNetStream *s); /* < 0 if unknown */
 bool mpv_net_stream_is_seekable(const MpvNetStream *s);
@@ -111,6 +117,8 @@ void mpv_net_free_bytes(uint8_t *data, size_t len);
 /* Native HLS/DASH Adaptive Bitrate stream */
 MpvNetAbrStream *mpv_net_abr_open(const MpvNetOpenOpts *opts, MpvNetAbrMode mode, uint64_t cap);
 int64_t mpv_net_abr_read(MpvNetAbrStream *s, uint8_t *buf, size_t len);
+int64_t mpv_net_abr_read_interruptible(MpvNetAbrStream *s, uint8_t *buf, size_t len,
+                                       MpvNetReadInterrupt interrupt, void *ctx);
 double mpv_net_abr_seek_time(MpvNetAbrStream *s, double target_secs);
 double mpv_net_abr_duration(const MpvNetAbrStream *s);
 bool mpv_net_abr_is_live(const MpvNetAbrStream *s);

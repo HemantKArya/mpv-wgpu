@@ -298,9 +298,11 @@ static int fill_buffer(struct stream *s, void *buffer, int max_len)
         return -1;
     int64_t r = -1;
     if (p->net) {
-        r = mpv_net_stream_read(p->net, (uint8_t *)buffer, (size_t)max_len);
+        r = mpv_net_stream_read_interruptible(p->net, buffer, max_len,
+            s->read_interrupt.check, s->read_interrupt.context);
     } else if (p->abr) {
-        r = mpv_net_abr_read(p->abr, (uint8_t *)buffer, (size_t)max_len);
+        r = mpv_net_abr_read_interruptible(p->abr, buffer, max_len,
+            s->read_interrupt.check, s->read_interrupt.context);
     }
     if (r > 0)
         return (int)r;
@@ -617,6 +619,7 @@ const stream_info_t stream_info_fasthttp = {
 struct fasthttp_avio_cookie {
     MpvNetStream *net;
     AVIOContext *transport;
+    struct demuxer *demuxer;
     struct mp_cancel *cancel;
     struct mp_cancel *slave_cancel;
     int64_t pos;
@@ -658,17 +661,23 @@ static void on_avio_cancel(void *ctx)
         mpv_net_stream_cancel(c->net);
 }
 
+static bool interrupt_avio_read(void *ctx)
+{
+    return demux_read_interrupted(ctx);
+}
+
 static int avio_read_cb(void *opaque, uint8_t *buf, int buf_size)
 {
     struct fasthttp_avio_cookie *c = opaque;
-    if (!c || !c->net || (c->cancel && mp_cancel_test(c->cancel)))
+    if (!c || !c->net || demux_read_interrupted(c->demuxer))
         return AVERROR_EXIT;
-    int64_t r = mpv_net_stream_read(c->net, buf, (size_t)buf_size);
+    int64_t r = mpv_net_stream_read_interruptible(c->net, buf, buf_size,
+                                                interrupt_avio_read, c->demuxer);
     if (r > 0) {
         c->pos += r;
         return (int)r;
     }
-    if (c->cancel && mp_cancel_test(c->cancel))
+    if (demux_read_interrupted(c->demuxer))
         return AVERROR_EXIT;
     if (r == 0)
         return AVERROR_EOF;
@@ -818,6 +827,7 @@ static int open_nested_transport(struct demuxer *demuxer, AVIOContext **pb_out,
 
     struct fasthttp_avio_cookie *c = talloc_zero(NULL, struct fasthttp_avio_cookie);
     c->net = ns;
+    c->demuxer = demuxer;
     c->cancel = demuxer->cancel;
     c->pos = start_offset;
     c->size = mpv_net_stream_size(ns);

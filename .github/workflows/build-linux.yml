@@ -50,11 +50,13 @@ jobs:
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
             libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
-            librubberband-dev libcdio-paranoia-dev
+            librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev
 
       - name: Configure & compile mpv + libmpv
         run: |
+          bash scripts/fetch-libplacebo.sh
           meson setup mpv/build mpv \
+            -Dlibplacebo:vulkan=disabled \
             --buildtype=release \
             -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \

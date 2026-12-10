@@ -48,6 +48,7 @@
 #include "audio/fmt-conversion.h"
 #include "video/fmt-conversion.h"
 #include "video/hwdec.h"
+#include "video/out/gpu/hwdec.h"
 
 #include "f_lavfi.h"
 #include "filter.h"
@@ -567,9 +568,9 @@ static void init_graph(struct lavfi *c)
             struct mp_hwdec_ctx *hwdec_ctx = NULL;
             if (c->hwdec_interop) {
                 int imgfmt =
-                    mp_hwdec_driver_get_imgfmt_for_name(c->hwdec_interop);
+                    ra_hwdec_driver_get_imgfmt_for_name(c->hwdec_interop);
                 enum AVHWDeviceType device_type =
-                    mp_hwdec_driver_get_device_type_for_name(c->hwdec_interop);
+                    ra_hwdec_driver_get_device_type_for_name(c->hwdec_interop);
                 hwdec_ctx = mp_filter_load_hwdec_device(c->f, imgfmt, device_type);
             } else {
                 hwdec_ctx = hwdec_devices_get_first(info->hwdec_devs);
@@ -1159,7 +1160,7 @@ const struct mp_user_filter_entry af_lavfi = {
             {"o", OPT_KEYVALUELIST(avopts)},
             {"hwdec_interop",
              OPT_STRING_VALIDATE(hwdec_interop,
-                                 mp_hwdec_validate_drivers_only_opt)},
+                                 ra_hwdec_validate_drivers_only_opt)},
             {0}
         },
         .priv_defaults = &(const OPT_BASE_STRUCT){
@@ -1181,7 +1182,7 @@ const struct mp_user_filter_entry af_lavfi_bridge = {
             {"o", OPT_KEYVALUELIST(avopts)},
             {"hwdec_interop",
              OPT_STRING_VALIDATE(hwdec_interop,
-                                 mp_hwdec_validate_drivers_only_opt)},
+                                 ra_hwdec_validate_drivers_only_opt)},
             {0}
         },
         .priv_defaults = &(const OPT_BASE_STRUCT){
@@ -1203,7 +1204,7 @@ const struct mp_user_filter_entry vf_lavfi = {
             {"o", OPT_KEYVALUELIST(avopts)},
             {"hwdec_interop",
              OPT_STRING_VALIDATE(hwdec_interop,
-                                 mp_hwdec_validate_drivers_only_opt)},
+                                 ra_hwdec_validate_drivers_only_opt)},
             {0}
         },
         .priv_defaults = &(const OPT_BASE_STRUCT){
@@ -1225,7 +1226,7 @@ const struct mp_user_filter_entry vf_lavfi_bridge = {
             {"o", OPT_KEYVALUELIST(avopts)},
             {"hwdec_interop",
              OPT_STRING_VALIDATE(hwdec_interop,
-                                 mp_hwdec_validate_drivers_only_opt)},
+                                 ra_hwdec_validate_drivers_only_opt)},
 
             {0}
         },

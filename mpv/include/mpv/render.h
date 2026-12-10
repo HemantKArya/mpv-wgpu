@@ -463,17 +463,6 @@ typedef enum mpv_render_param_type {
      * Ignored with MPV_RENDER_API_TYPE_SW.
      */
     MPV_RENDER_PARAM_RENDERER = 23,
-    /**
-     * Optional parameters for initializing the wgpu renderer. Valid for
-     * mpv_render_context_create().
-     * Type: mpv_wgpu_init_params*
-     */
-    MPV_RENDER_PARAM_WGPU_INIT_PARAMS = 24,
-    /**
-     * Describes a wgpu render target. Valid for mpv_render_context_render().
-     * Type: mpv_wgpu_target*
-     */
-    MPV_RENDER_PARAM_WGPU_TARGET = 25,
 } mpv_render_param_type;
 
 /**

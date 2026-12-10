@@ -330,11 +330,17 @@ typedef struct stream_info_st {
                         // is set, or the stream's open() function handles it
 } stream_info_t;
 
+struct stream_read_interrupt {
+    bool (*check)(void *context);
+    void *context;
+};
+
 typedef struct stream {
     const struct stream_info_st *info;
 
     // Read
     int (*fill_buffer)(struct stream *s, void *buffer, int max_len);
+    struct stream_read_interrupt read_interrupt;
     // Write
     int (*write_buffer)(struct stream *s, void *buffer, int len);
     // Seek

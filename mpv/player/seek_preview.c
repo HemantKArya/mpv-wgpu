@@ -5,7 +5,7 @@
  * Tier 1: Storyboard sprite sheets (YouTube/yt-dlp sb0..sb2, HTTP via mpv-net)
  * Tier 2: Read-only demuxer packet cache keyframe extraction (0 disk/net I/O)
  * Tier 3: Lazy in-process FFmpeg keyframe worker (local + sparse HTTP/proxy)
- * Tier 4: In-memory BGRA OSD overlay compositing via vo_wgpu / mpv-wgpu
+ * Tier 4: In-memory BGRA OSD overlay compositing through the native video output
  */
 
 #include <errno.h>

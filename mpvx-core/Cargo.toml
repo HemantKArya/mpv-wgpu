@@ -1,0 +1,16 @@
+[package]
+name = "mpvx-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Static Rust extensions for mpvx"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+mpv-audio = { path = "../mpv-audio" }
+mpv-cache = { path = "../mpv-cache" }
+mpv-ipc = { path = "../mpv-ipc" }
+mpv-net = { path = "../mpv-net" }
+mpv-parse = { path = "../mpv-parse" }

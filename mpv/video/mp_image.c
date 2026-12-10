@@ -40,6 +40,7 @@
 #include "mp_image.h"
 #include "osdep/threads.h"
 #include "sws_utils.h"
+#include "out/placebo/utils.h"
 
 // Determine strides, plane sizes, and total required size for an image
 // allocation. Returns total size on success, <0 on error. Unused planes

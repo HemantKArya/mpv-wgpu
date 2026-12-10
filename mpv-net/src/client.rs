@@ -58,7 +58,7 @@ impl fmt::Debug for NetClientConfig {
 impl Default for NetClientConfig {
     fn default() -> Self {
         Self {
-            user_agent: "mpv-wgpu/0.1 (mpv-net HTTP/2)".to_string(),
+            user_agent: "mpvx/0.1 (mpv-net HTTP/2)".to_string(),
             referer: None,
             custom_headers: None,
             http_proxy: None,

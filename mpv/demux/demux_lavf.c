@@ -356,7 +356,9 @@ static int mp_read(void *opaque, uint8_t *buf, int size)
              stream->read_error);
     if (ret > 0)
         return ret;
-    if (stream->read_error && !mp_cancel_test(stream->cancel))
+    if (demux_read_interrupted(demuxer))
+        return AVERROR_EXIT;
+    if (stream->read_error)
         return AVERROR(EIO);
     return AVERROR_EOF;
 }
@@ -1963,6 +1965,7 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
             avformat_flush(priv->avfc);
             priv->avfc->pb->eof_reached = 0;
             priv->avfc->pb->error = 0;
+            priv->retry_counter = 0;
             reset_dovi_split_state(demuxer);
         }
         return;
@@ -2029,8 +2032,15 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
         }
     }
 
+    if (priv->avfc->pb) {
+        priv->avfc->pb->eof_reached = 0;
+        priv->avfc->pb->error = 0;
+    }
+    priv->retry_counter = 0;
     int r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
-    if (r < 0 && (avsflags & AVSEEK_FLAG_BACKWARD)) {
+    if (r < 0 && !demux_read_interrupted(demuxer) &&
+        (avsflags & AVSEEK_FLAG_BACKWARD))
+    {
         // When seeking before the beginning of the file, and seeking fails,
         // try again without the backwards flag to make it seek to the
         // beginning.
@@ -2038,7 +2048,8 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
         r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
     }
 
-    if (r < 0 && !(avsflags & AVSEEK_FLAG_BYTE) && priv->stream &&
+    if (r < 0 && !demux_read_interrupted(demuxer) &&
+        !(avsflags & AVSEEK_FLAG_BYTE) && priv->stream &&
         priv->stream->seekable && !(priv->avif_flags & AVFMT_NO_BYTE_SEEK))
     {
         int64_t end = stream_get_size(priv->stream);

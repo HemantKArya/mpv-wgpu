@@ -47,8 +47,7 @@ WARNINGS=0
 
 # ── Check 1: Required headers ──
 echo "── Headers ──"
-REQUIRED_HEADERS=(client.h render.h render_wgpu.h)
-OPTIONAL_HEADERS=(stream_cb.h mpv_wgpu.h mpv_net.h)
+REQUIRED_HEADERS=(client.h render.h render_gl.h render_d3d11.h stream_cb.h mpv_net.h)
 
 for hdr in "${REQUIRED_HEADERS[@]}"; do
   if [ -f "$TMPDIR/include/mpv/$hdr" ]; then
@@ -56,15 +55,6 @@ for hdr in "${REQUIRED_HEADERS[@]}"; do
   else
     echo "  ✗ MISSING (required): include/mpv/$hdr"
     ERRORS=$((ERRORS + 1))
-  fi
-done
-
-for hdr in "${OPTIONAL_HEADERS[@]}"; do
-  if [ -f "$TMPDIR/include/mpv/$hdr" ]; then
-    echo "  ✓ include/mpv/$hdr"
-  else
-    echo "  ⚠ MISSING (optional): include/mpv/$hdr"
-    WARNINGS=$((WARNINGS + 1))
   fi
 done
 
@@ -171,6 +161,7 @@ bin_dir, tool = sys.argv[1], sys.argv[2]
 sys_dlls = {
     "advapi32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
     "combase.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "cryptbase.dll",
+    "avicap32.dll", "gdiplus.dll", "msimg32.dll", "wsock32.dll",
     "d2d1.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3dcompiler_47.dll",
     "dbghelp.dll", "dnsapi.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "dxva2.dll",
     "evr.dll", "gdi32.dll", "imagehlp.dll", "imm32.dll", "iphlpapi.dll",

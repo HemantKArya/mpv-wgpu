@@ -778,8 +778,7 @@ static void handle_update_cache(struct MPContext *mpctx)
             mpctx->cache_rebuffer_streak = 0;
         }
         if (mpctx->paused_for_cache && mpctx->cache_rebuffer_streak > 0) {
-            pause_wait = MPMIN(opts->cache_pause_wait +
-                               (double)mpctx->cache_rebuffer_streak * 1.0, 3.0);
+            pause_wait += MPCLAMP(3.0 - pause_wait, 0.0, mpctx->cache_rebuffer_streak);
         }
     }
 
@@ -827,8 +826,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                     mpctx->cache_rebuffer_streak = 0;
                 }
                 if (mpctx->cache_rebuffer_streak > 0) {
-                    pause_wait = MPMIN(opts->cache_pause_wait +
-                                       (double)mpctx->cache_rebuffer_streak * 1.0, 3.0);
+                    pause_wait += MPCLAMP(3.0 - pause_wait, 0.0, mpctx->cache_rebuffer_streak);
                 }
             }
         } else {

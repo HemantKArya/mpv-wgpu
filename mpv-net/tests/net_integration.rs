@@ -23,6 +23,16 @@ fn spawn_range_server(
     fail_first_n_chunk1: Arc<AtomicU32>,
     stall_after_bytes: Option<usize>,
 ) -> std::net::SocketAddr {
+    spawn_range_server_filtered(data, per_req_delay, fail_first_n_chunk1, stall_after_bytes, None)
+}
+
+fn spawn_range_server_filtered(
+    data: Arc<Vec<u8>>,
+    per_req_delay: Duration,
+    fail_first_n_chunk1: Arc<AtomicU32>,
+    stall_after_bytes: Option<usize>,
+    bad_offset: Option<usize>,
+) -> std::net::SocketAddr {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std_listener.set_nonblocking(true).unwrap();
     let addr = std_listener.local_addr().unwrap();
@@ -75,6 +85,13 @@ fn spawn_range_server(
                         } else {
                             e_str.parse().unwrap_or(data.len() - 1).min(data.len() - 1)
                         };
+
+                        if bad_offset == Some(s) {
+                            let _ = sock.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                            ).await;
+                            continue;
+                        }
 
                         if s > 0 && fails.load(Ordering::Relaxed) > 0 {
                             let prev = fails.fetch_sub(1, Ordering::Relaxed);
@@ -496,14 +513,12 @@ fn test_c_ffi_null_safety_and_lifecycle() {
     }
 }
 
-#[test]
-fn test_sequential_200_ok_disk_spill_and_in_cache_seek() {
-    let payload = Arc::new(make_deterministic_payload(4 * 1024 * 1024));
+fn spawn_sequential_server(payload: Arc<Vec<u8>>) -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let data = Arc::clone(&payload);
+    let data = payload;
     shared_runtime().spawn(async move {
         let l = TcpListener::from_std(listener).unwrap();
         while let Ok((mut sock, _)) = l.accept().await {
@@ -520,6 +535,163 @@ fn test_sequential_200_ok_disk_spill_and_in_cache_seek() {
             });
         }
     });
+
+    addr
+}
+
+#[test]
+fn slow_sequential_reader_keeps_unread_bytes_when_spill_is_unavailable() {
+    let payload = Arc::new(make_deterministic_payload(3 * 1024 * 1024));
+    let addr = spawn_sequential_server(Arc::clone(&payload));
+
+    for disk_cache_mode in [mpv_net::DiskCacheMode::Off, mpv_net::DiskCacheMode::On] {
+        let stream = FastHttpStream::open(
+            &format!("http://{addr}/sequential.mp4"),
+            NetClientConfig {
+                chunk_size: 64 * 1024,
+                max_cache_bytes: 128 * 1024,
+                max_disk_cache_bytes: 1024 * 1024,
+                disk_cache_mode,
+                ..Default::default()
+            },
+        ).unwrap();
+        // A paused player lets the connection run ahead of its demuxer.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut offset = 0;
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let count = stream.read(&mut buf).unwrap();
+            if count == 0 {
+                break;
+            }
+            assert_eq!(&buf[..count], &payload[offset..offset + count]);
+            offset += count;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(offset, payload.len());
+    }
+}
+
+#[test]
+fn cached_range_does_not_bridge_an_unfetched_gap() {
+    let chunk_size = 64 * 1024;
+    let payload = Arc::new(make_deterministic_payload(16 * chunk_size));
+    let addr = spawn_range_server(
+        Arc::clone(&payload),
+        Duration::ZERO,
+        Arc::new(AtomicU32::new(0)),
+        None,
+    );
+    let stream = FastHttpStream::open(
+        &format!("http://{addr}/tail.mp4"),
+        NetClientConfig {
+            chunk_size,
+            max_cache_bytes: 8 * chunk_size,
+            concurrency: 2,
+            ..Default::default()
+        },
+    ).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.stats().bytes_downloaded < (6 * chunk_size) as u64 {
+        assert!(Instant::now() < deadline, "timed out waiting for prefetch");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (start, end) = stream.cached_range();
+    assert_eq!(start, 0);
+    assert!(end <= (5 * chunk_size) as u64, "tail bridged the hole: {end}");
+}
+
+#[test]
+fn unreadable_disk_block_is_fetched_again() {
+    let chunk_size = 64 * 1024;
+    let payload = Arc::new(make_deterministic_payload(16 * chunk_size));
+    let addr = spawn_range_server(
+        Arc::clone(&payload),
+        Duration::ZERO,
+        Arc::new(AtomicU32::new(0)),
+        None,
+    );
+    let dir = std::env::temp_dir().join(format!("mpvx-spool-failure-{}", std::process::id()));
+    let stream = FastHttpStream::open(
+        &format!("http://{addr}/disk.mp4"),
+        NetClientConfig {
+            chunk_size,
+            max_cache_bytes: 2 * chunk_size,
+            concurrency: 1,
+            disk_cache_mode: mpv_net::DiskCacheMode::On,
+            disk_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    ).unwrap();
+    let mut bytes = [0; 16384];
+    while stream.read(&mut bytes).unwrap() > 0 {}
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.stats().active_requests > 0 {
+        assert!(Instant::now() < deadline, "timed out waiting for disk flush");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stream.stats().cached_disk_bytes > 0);
+    let spool = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    std::fs::OpenOptions::new().write(true).open(spool).unwrap().set_len(0).unwrap();
+
+    stream.seek(0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = stream.read(&mut bytes).map(|count| bytes[..count].to_vec());
+        drop(stream);
+        let _ = tx.send(result);
+    });
+    let recovered = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    assert!(!recovered.is_empty());
+    assert_eq!(recovered, payload[..recovered.len()]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::fs::remove_dir(&dir).is_err() {
+        assert!(Instant::now() < deadline, "timed out waiting for spool cleanup");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn failed_tail_prefetch_does_not_break_an_unrelated_read() {
+    let chunk_size = 64 * 1024;
+    let payload = Arc::new(make_deterministic_payload(16 * chunk_size));
+    let addr = spawn_range_server_filtered(
+        Arc::clone(&payload),
+        Duration::ZERO,
+        Arc::new(AtomicU32::new(0)),
+        None,
+        Some(15 * chunk_size),
+    );
+    let stream = FastHttpStream::open(
+        &format!("http://{addr}/video.mp4"),
+        NetClientConfig {
+            chunk_size,
+            max_cache_bytes: 2 * chunk_size,
+            disk_cache_mode: mpv_net::DiskCacheMode::Off,
+            ..Default::default()
+        },
+    ).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let mut offset = 0;
+    let mut buf = vec![0; chunk_size];
+    while offset < 6 * chunk_size {
+        let count = stream.read(&mut buf).unwrap();
+        assert!(count > 0);
+        assert_eq!(&buf[..count], &payload[offset..offset + count]);
+        offset += count;
+    }
+
+    // A failure at the target itself still reaches the caller.
+    stream.seek((15 * chunk_size) as u64).unwrap();
+    assert!(stream.read(&mut buf).unwrap_err().contains("404"));
+}
+
+#[test]
+fn test_sequential_200_ok_disk_spill_and_in_cache_seek() {
+    let payload = Arc::new(make_deterministic_payload(4 * 1024 * 1024));
+    let addr = spawn_sequential_server(Arc::clone(&payload));
 
     let cfg = NetClientConfig {
         chunk_size: 256 * 1024,
@@ -1443,10 +1615,20 @@ fn test_abr_seek_after_eof_and_lru_cache_hit() {
                         .split_whitespace()
                         .nth(1)
                         .unwrap_or("/");
+                    if path == "/missing.ts" {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                        ).await;
+                        continue;
+                    }
                     let (ct, body): (&str, Vec<u8>) = match path {
                         "/index.m3u8" => (
                             "application/vnd.apple.mpegurl",
                             b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXTINF:4.0,\nseg3.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                        ),
+                        "/broken.m3u8" => (
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nmissing.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n".to_vec(),
                         ),
                         "/seg0.ts" => {
                             rc.fetch_add(1, Ordering::Relaxed);
@@ -1530,6 +1712,26 @@ fn test_abr_seek_after_eof_and_lru_cache_hit() {
         "Expected post-EOF backward seek to serve entirely from ABR LRU cache without HTTP fetches"
     );
     assert!(abr.stats().cache_hits >= 3);
+
+    let broken = AbrStream::open(
+        &format!("http://{addr}/broken.m3u8"),
+        NetClientConfig::default(),
+        AbrMode::Auto,
+    ).unwrap();
+    loop {
+        match broken.read(&mut buf) {
+            Ok(n) => assert!(n > 0, "segment failure must not be reported as EOF"),
+            Err(error) => {
+                assert!(error.contains("404"), "{error}");
+                assert_eq!(broken.read(&mut buf).unwrap_err(), error);
+                break;
+            }
+        }
+    }
+    broken.seek_time(8.0).unwrap();
+    let n = broken.read(&mut buf).unwrap();
+    assert!(n > 0);
+    assert_eq!(&buf[..n], &seg2[..n]);
 }
 
 #[test]

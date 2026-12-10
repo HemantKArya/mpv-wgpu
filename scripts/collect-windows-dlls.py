@@ -79,6 +79,10 @@ WINDOWS_SYSTEM_DLLS = frozenset({
     "winmm.dll",
     "winspool.drv",
     "wldap32.dll",
+    "avicap32.dll",
+    "gdiplus.dll",
+    "msimg32.dll",
+    "wsock32.dll",
     "ws2_32.dll",
     "wtsapi32.dll",
 })

@@ -4194,12 +4194,11 @@ static int mp_property_libass_version(void *ctx, struct m_property *prop,
     return m_property_int64_ro(action, arg, ass_library_version());
 }
 
-#include "mpv_wgpu.h"
 
 static int mp_property_libplacebo_version(void *ctx, struct m_property *prop,
                                           int action, void *arg)
 {
-    return m_property_strdup_ro(action, arg, mpv_wgpu_version());
+    return m_property_strdup_ro(action, arg, PL_VERSION);
 }
 
 static int mp_property_subrandr_version(void *ctx, struct m_property *prop,

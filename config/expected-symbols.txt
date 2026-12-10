@@ -1,4 +1,4 @@
-# Expected exported C API symbols in libmpv (official libmpv + mpv-wgpu + mpv-net)
+# Expected exported C API symbols in libmpv (official libmpv + mpv-net)
 # Used by scripts/verify-archive.sh to validate builds
 mpv_client_api_version
 mpv_client_id
@@ -51,8 +51,38 @@ mpv_unobserve_property
 mpv_wait_async_requests
 mpv_wait_event
 mpv_wakeup
-mpv_wgpu_create
-mpv_wgpu_destroy
-mpv_wgpu_render
-mpv_wgpu_version
 mpv_net_version
+mpv_net_last_error
+mpv_net_stream_open
+mpv_net_stream_read
+mpv_net_stream_read_interruptible
+mpv_net_stream_seek
+mpv_net_stream_size
+mpv_net_stream_is_seekable
+mpv_net_stream_cached_range
+mpv_net_stream_update_url
+mpv_net_stream_mime_type
+mpv_net_stream_cancel
+mpv_net_stream_stats
+mpv_net_stream_close
+mpv_net_free_bytes
+mpv_net_fetch_bytes
+mpv_net_abr_open
+mpv_net_abr_read
+mpv_net_abr_read_interruptible
+mpv_net_abr_seek_time
+mpv_net_abr_duration
+mpv_net_abr_is_live
+mpv_net_abr_variant_count
+mpv_net_abr_variant_info
+mpv_net_abr_set_variant
+mpv_net_abr_cancel
+mpv_net_abr_stats
+mpv_net_abr_close
+mpv_net_aes_ctr_create
+mpv_net_aes_ctr_apply
+mpv_net_aes_ctr_destroy
+mpv_net_aes_cbc_create
+mpv_net_aes_cbc_decrypt_blocks
+mpv_net_aes_cbc_unpad_len
+mpv_net_aes_cbc_destroy

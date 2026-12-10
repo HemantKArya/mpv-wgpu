@@ -91,15 +91,12 @@ trap 'rm -rf "$STAGING" "$CLI_STAGING"' EXIT
 
 mkdir -p "$STAGING/include/mpv" "$STAGING/lib" "$STAGING/META-INF"
 
-# 1. Public mpv headers + wgpu/net extension headers
-for hdr in client.h render.h render_wgpu.h stream_cb.h; do
+# 1. Public libmpv and networking headers
+for hdr in client.h render.h render_gl.h render_d3d11.h stream_cb.h; do
   if [ -f "$MPV_DIR/include/mpv/$hdr" ]; then
     cp -p "$MPV_DIR/include/mpv/$hdr" "$STAGING/include/mpv/"
   fi
 done
-if [ -f "$ROOT_DIR/mpv-wgpu/include/mpv_wgpu.h" ]; then
-  cp -p "$ROOT_DIR/mpv-wgpu/include/mpv_wgpu.h" "$STAGING/include/mpv/"
-fi
 if [ -f "$ROOT_DIR/mpv-net/include/mpv_net.h" ]; then
   cp -p "$ROOT_DIR/mpv-net/include/mpv_net.h" "$STAGING/include/mpv/"
 fi
@@ -170,7 +167,10 @@ case "$PLATFORM" in
       rmdir "$CLI_STAGING/lib" 2>/dev/null || true
       [ -f "$STAGING/NOTICE.md" ] && cp -p "$STAGING/NOTICE.md" "$CLI_STAGING/NOTICE.md"
       if command -v patchelf >/dev/null 2>&1; then
-        patchelf --set-rpath '$ORIGIN/../lib' "$CLI_STAGING/bin/mpv" 2>/dev/null || true
+        patchelf --set-rpath '$ORIGIN/../lib' "$CLI_STAGING/bin/mpv"
+        if [ -d "$CLI_STAGING/lib" ]; then
+          find "$CLI_STAGING/lib" -maxdepth 1 -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN' {} +
+        fi
       fi
       tar -czf "$OUT_DIR/mpv-${PLATFORM}-${ARCH}.tar.gz" -C "$CLI_STAGING" .
     fi
@@ -285,7 +285,7 @@ esac
 RUST_VER="$(rustc --version 2>/dev/null || echo 'unknown')"
 MESON_VER="$(meson --version 2>/dev/null || echo 'unknown')"
 {
-  echo "PROJECT=mpv-wgpu"
+  echo "PROJECT=mpvx"
   echo "VERSION=${VERSION}"
   echo "COMMIT=${GIT_SHA}"
   echo "PLATFORM=${PLATFORM}"
@@ -293,7 +293,7 @@ MESON_VER="$(meson --version 2>/dev/null || echo 'unknown')"
   echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "RUST_VERSION=${RUST_VER}"
   echo "MESON_VERSION=${MESON_VER}"
-  echo "RENDERER=wgpu (Vulkan/Metal/DX12/GLES)"
+  echo "RENDERER=mpv (gpu/gpu-next, platform dependent)"
   [ -n "$NDK_VERSION" ] && echo "NDK_VERSION=${NDK_VERSION}"
   [ -n "$ANDROID_ABI" ] && echo "ANDROID_ABI=${ANDROID_ABI}"
 } > "$STAGING/META-INF/BUILD_INFO.txt"

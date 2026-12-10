@@ -38,7 +38,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew install -q pkgconf meson ninja ffmpeg libass luajit mujs \
+          brew install -q pkgconf meson ninja ffmpeg libass libplacebo vulkan-headers luajit mujs \
             little-cms2 jpeg-turbo uchardet libarchive libbluray libdvdnav rubberband zimg dylibbundler
 
       - name: Configure & compile mpv + libmpv

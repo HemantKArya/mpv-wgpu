@@ -5,8 +5,6 @@
 #include "config.h"
 #include "hwdec.h"
 #include "osdep/threads.h"
-#include "common/msg.h"
-#include "options/m_option.h"
 
 struct mp_hwdec_devices {
     mp_mutex lock;
@@ -126,6 +124,15 @@ static const struct hwcontext_fns *const hwcontext_fns[] = {
 #if HAVE_D3D9_HWACCEL
     &hwcontext_fns_dxva2,
 #endif
+#if HAVE_DRM
+    &hwcontext_fns_drmprime,
+#endif
+#if HAVE_VAAPI
+    &hwcontext_fns_vaapi,
+#endif
+#if HAVE_VDPAU
+    &hwcontext_fns_vdpau,
+#endif
     NULL,
 };
 
@@ -136,58 +143,4 @@ const struct hwcontext_fns *hwdec_get_hwcontext_fns(int av_hwdevice_type)
             return hwcontext_fns[n];
     }
     return NULL;
-}
-
-struct hwdec_name_map {
-    const char *name;
-    int imgfmt;
-    enum AVHWDeviceType device_type;
-};
-
-static const struct hwdec_name_map hwdec_name_table[] = {
-    {"vaapi",        IMGFMT_VAAPI,        AV_HWDEVICE_TYPE_VAAPI},
-    {"drmprime",     IMGFMT_DRMPRIME,     AV_HWDEVICE_TYPE_DRM},
-    {"cuda",         IMGFMT_CUDA,         AV_HWDEVICE_TYPE_CUDA},
-    {"d3d11va",      IMGFMT_D3D11,        AV_HWDEVICE_TYPE_D3D11VA},
-    {"dxva2",        IMGFMT_DXVA2,        AV_HWDEVICE_TYPE_DXVA2},
-    {"videotoolbox", IMGFMT_VIDEOTOOLBOX, AV_HWDEVICE_TYPE_VIDEOTOOLBOX},
-    {"vulkan",       IMGFMT_VULKAN,       AV_HWDEVICE_TYPE_VULKAN},
-    {"mediacodec",   IMGFMT_MEDIACODEC,   AV_HWDEVICE_TYPE_MEDIACODEC},
-    {0}
-};
-
-int mp_hwdec_validate_drivers_only_opt(struct mp_log *log, const struct m_option *opt,
-                                       struct bstr name, const char **value)
-{
-    struct bstr param = bstr0(*value);
-    if (bstr_equals0(param, "") || bstr_equals0(param, "no"))
-        return 1;
-    for (int i = 0; hwdec_name_table[i].name; i++) {
-        if (bstr_equals0(param, hwdec_name_table[i].name))
-            return 1;
-    }
-    mp_err(log, "Unknown hwdec driver: '%.*s'\n", BSTR_P(param));
-    return M_OPT_INVALID;
-}
-
-int mp_hwdec_driver_get_imgfmt_for_name(const char *name)
-{
-    if (!name)
-        return IMGFMT_NONE;
-    for (int i = 0; hwdec_name_table[i].name; i++) {
-        if (strcmp(name, hwdec_name_table[i].name) == 0)
-            return hwdec_name_table[i].imgfmt;
-    }
-    return IMGFMT_NONE;
-}
-
-enum AVHWDeviceType mp_hwdec_driver_get_device_type_for_name(const char *name)
-{
-    if (!name)
-        return AV_HWDEVICE_TYPE_NONE;
-    for (int i = 0; hwdec_name_table[i].name; i++) {
-        if (strcmp(name, hwdec_name_table[i].name) == 0)
-            return hwdec_name_table[i].device_type;
-    }
-    return AV_HWDEVICE_TYPE_NONE;
 }

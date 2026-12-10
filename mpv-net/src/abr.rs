@@ -247,6 +247,8 @@ struct ReadyChunk {
     is_eof: bool,
 }
 
+type ChunkResult = Result<ReadyChunk, (u64, String)>;
+
 type SegCacheKey = (String, Option<(u64, u64)>);
 
 struct SegLruCache {
@@ -322,9 +324,9 @@ pub struct AbrStream {
     seek_notify: Arc<Notify>,
     cancel: CancellationToken,
     closed: Arc<AtomicBool>,
-    rx: Mutex<mpsc::Receiver<Result<ReadyChunk, String>>>,
+    rx: Mutex<mpsc::Receiver<ChunkResult>>,
     pending: Mutex<Bytes>,
-    eof: AtomicBool,
+    terminal: Mutex<Option<(u64, Result<(), String>)>>,
 }
 
 async fn read_segment_body(
@@ -772,7 +774,7 @@ async fn stream_segment_progressive(
     seg: &MediaSegment,
     initial_resp: Option<OpenedSegResp>,
     epoch: u64,
-    tx: &mpsc::Sender<Result<ReadyChunk, String>>,
+    tx: &mpsc::Sender<ChunkResult>,
     cancel: &CancellationToken,
     global_cancel: &CancellationToken,
     seek_notify: &Notify,
@@ -1295,6 +1297,30 @@ impl AbrStream {
             let mut bg_warm_started = false;
             let mut inflight: VecDeque<PrefetchTask> = VecDeque::new();
 
+            // One failed segment ends this position only. A seek must still be
+            // able to restart the worker, including when the queue is full.
+            let wait_after_failure = async |epoch, error| {
+                if epoch_bg.load(Ordering::Acquire) != epoch {
+                    return true;
+                }
+                tokio::select! {
+                    _ = tok_bg.cancelled() => return false,
+                    _ = seek_notify_bg.notified() => return true,
+                    result = tx.send(Err((epoch, error))) => {
+                        if result.is_err() {
+                            return false;
+                        }
+                    },
+                }
+                if epoch_bg.load(Ordering::Acquire) != epoch {
+                    return true;
+                }
+                tokio::select! {
+                    _ = tok_bg.cancelled() => false,
+                    _ = seek_notify_bg.notified() => true,
+                }
+            };
+
             loop {
                 if tok_bg.is_cancelled() {
                     break;
@@ -1690,14 +1716,18 @@ impl AbrStream {
                             if e == "Cancelled" && epoch_bg.load(Ordering::Acquire) != active_epoch {
                                 continue;
                             }
-                            let _ = tx.send(Err(e)).await;
+                            if wait_after_failure(active_epoch, e).await {
+                                continue;
+                            }
                             break;
                         }
                         Err(e) => {
                             if e.is_cancelled() && epoch_bg.load(Ordering::Acquire) != active_epoch {
                                 continue;
                             }
-                            let _ = tx.send(Err(format!("Segment join error: {e}"))).await;
+                            if wait_after_failure(active_epoch, format!("Segment join error: {e}")).await {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1847,7 +1877,9 @@ impl AbrStream {
                                         break;
                                     }
                                     Ok(Err(SegStreamOutcome::Failed(e))) => {
-                                        let _ = tx.send(Err(e)).await;
+                                        if wait_after_failure(active_epoch, e).await {
+                                            continue;
+                                        }
                                         break;
                                     }
                                     _ => {}
@@ -1922,7 +1954,9 @@ impl AbrStream {
                         }
                         SegStreamOutcome::ChannelClosed => break,
                         SegStreamOutcome::Failed(e) => {
-                            let _ = tx.send(Err(e)).await;
+                            if wait_after_failure(active_epoch, e).await {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1953,16 +1987,27 @@ impl AbrStream {
             closed,
             rx: Mutex::new(rx),
             pending: Mutex::new(Bytes::new()),
-            eof: AtomicBool::new(false),
+            terminal: Mutex::new(None),
         })
     }
 
     pub fn read(&self, out: &mut [u8]) -> Result<usize, String> {
+        self.read_interruptible(out, None)
+    }
+
+    pub(crate) fn read_interruptible(
+        &self,
+        out: &mut [u8],
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, String> {
         if out.is_empty() {
             return Ok(0);
         }
         if self.closed.load(Ordering::Acquire) || self.cancel.is_cancelled() {
             return Err("Cancelled".to_string());
+        }
+        if interrupt.is_some_and(|check| check()) {
+            return Err("Interrupted".to_string());
         }
         {
             let mut p = self.pending.lock().unwrap();
@@ -1973,34 +2018,47 @@ impl AbrStream {
                 return Ok(n);
             }
         }
-        if self.eof.load(Ordering::Acquire) {
-            return Ok(0);
+        let epoch = self.seek_epoch.load(Ordering::Acquire);
+        if let Some((_, result)) = self.terminal.lock().unwrap().as_ref()
+            .filter(|(terminal_epoch, _)| *terminal_epoch == epoch)
+        {
+            return result.clone().map(|()| 0);
         }
 
         loop {
-            let cur_epoch = self.seek_epoch.load(Ordering::Acquire);
             let mut rx_g = self.rx.lock().unwrap();
             let next = shared_runtime().block_on(async {
-                tokio::select! {
-                    _ = self.cancel.cancelled() => None,
-                    msg = rx_g.recv() => Some(msg),
+                loop {
+                    if interrupt.is_some_and(|check| check()) {
+                        return Err("Interrupted".to_string());
+                    }
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return Err("Cancelled".to_string()),
+                        msg = rx_g.recv() => return Ok(msg),
+                        _ = tokio::time::sleep(Duration::from_millis(25)), if interrupt.is_some() => {},
+                    }
                 }
-            });
+            })?;
             drop(rx_g);
 
             match next {
-                None => return Err("Cancelled".to_string()),
-                Some(None) => {
-                    self.eof.store(true, Ordering::Release);
+                None => {
+                    *self.terminal.lock().unwrap() = Some((epoch, Ok(())));
                     return Ok(0);
                 }
-                Some(Some(Err(e))) => return Err(e),
-                Some(Some(Ok(chunk))) => {
-                    if chunk.epoch < cur_epoch {
+                Some(Err((failed_epoch, error))) => {
+                    if failed_epoch != self.seek_epoch.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    *self.terminal.lock().unwrap() = Some((failed_epoch, Err(error.clone())));
+                    return Err(error);
+                }
+                Some(Ok(chunk)) => {
+                    if chunk.epoch != self.seek_epoch.load(Ordering::Acquire) {
                         continue;
                     }
                     if chunk.is_eof {
-                        self.eof.store(true, Ordering::Release);
+                        *self.terminal.lock().unwrap() = Some((chunk.epoch, Ok(())));
                         return Ok(0);
                     }
                     let n = chunk.data.len().min(out.len());
@@ -2038,10 +2096,11 @@ impl AbrStream {
         };
         let _ = seg_idx;
 
-        let new_epoch = self.seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut pending_seek = self.pending_seek.lock().unwrap();
+        let new_epoch = self.seek_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         *self.pending.lock().unwrap() = Bytes::new();
-        self.eof.store(false, Ordering::Release);
-        *self.pending_seek.lock().unwrap() = Some((new_epoch, clamped));
+        *self.terminal.lock().unwrap() = None;
+        *pending_seek = Some((new_epoch, clamped));
         self.seeks.fetch_add(1, Ordering::Relaxed);
         self.seek_notify.notify_one();
         Ok(actual_pts)

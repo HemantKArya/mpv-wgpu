@@ -118,13 +118,11 @@ struct hwcontext_fns {
 // recursive includes). May return NULL for unknown device types.
 const struct hwcontext_fns *hwdec_get_hwcontext_fns(int av_hwdevice_type);
 
-// Lightweight driver-name helpers (used by f_lavfi without pulling in VO GPU headers).
-OPT_STRING_VALIDATE_FUNC(mp_hwdec_validate_drivers_only_opt);
-int mp_hwdec_driver_get_imgfmt_for_name(const char *name);
-enum AVHWDeviceType mp_hwdec_driver_get_device_type_for_name(const char *name);
-
 extern const struct hwcontext_fns hwcontext_fns_cuda;
 extern const struct hwcontext_fns hwcontext_fns_d3d11;
+extern const struct hwcontext_fns hwcontext_fns_drmprime;
 extern const struct hwcontext_fns hwcontext_fns_dxva2;
+extern const struct hwcontext_fns hwcontext_fns_vaapi;
+extern const struct hwcontext_fns hwcontext_fns_vdpau;
 
 #endif

@@ -1,15 +1,27 @@
 # Changelog
 
-All notable changes and architectural improvements in **mpv-wgpu** are documented in this file.
+All notable changes and architectural improvements in **mpvx** are documented in this file.
 
 ---
 
 ## [Unreleased]
 
+### Seeking and buffering
+
+- Interrupt obsolete HTTP reads when a seek supersedes them.
+- Preserve unread sequential HTTP data when the player is paused or disk spill cannot keep up.
+- Report contiguous buffered byte ranges, contain speculative failures to their own ranges, and refetch unreadable disk blocks.
+- Allow HLS and DASH seeks to recover from an earlier failed segment.
+
+### Rendering
+
+- Restore upstream mpv's native video outputs, hardware decoding and libmpv rendering APIs.
+- Build the remaining Rust extensions through `mpvx-core`. The libmpv library and CLI retain mpv-compatible filenames.
+
 ### Added
 
 - **Built-In Seekbar Thumbnail Previews (`--seek-preview`)**
-  - **Core Engine:** Implemented a zero-subprocess, 4-tier native preview engine (`mpv/player/seek_preview.{h,c}`) with latest-wins request coalescing, automatic 15s idle teardown, and in-memory GPU compositing via `vo_wgpu` / `mpv-wgpu` (`OSDTYPE_EXTERNAL2`).
+  - **Core Engine:** Implemented a zero-subprocess, 4-tier native preview engine (`mpv/player/seek_preview.{h,c}`) with latest-wins request coalescing, automatic 15s idle teardown, and in-memory compositing through mpv’s OSD (`OSDTYPE_EXTERNAL2`).
   - **Tier 0 (LRU Tile Cache):** Configurable in-memory BGRA tile cache (`--seek-preview-cache`, default `128`) for instant re-hover lookups.
   - **Tier 1 (Storyboard Sprite Sheets):** Added `mpv_net_fetch_bytes` / `mpv_net_free_bytes` in `mpv-net` and storyboard extraction in `ytdl_hook.lua` (`sb0`/`sb1`/`sb2`) with single-pass BGRA sheet caching and tile cropping.
   - **Tier 2 (Zero-I/O Demux Cache):** Added `demux_copy_cached_keyframe` in `mpv/demux/demux.c` to decode keyframes already resident in the demuxer cache without disk or network I/O.

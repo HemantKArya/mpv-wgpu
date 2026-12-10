@@ -18,6 +18,6 @@
 #include "common.h"
 #include "version.h"
 
-const char mpv_version[]  = "mpv " VERSION;
+const char mpv_version[]  = "mpvx " VERSION;
 const char mpv_builddate[] = BUILDDATE;
 const char mpv_copyright[] = MPVCOPYRIGHT;

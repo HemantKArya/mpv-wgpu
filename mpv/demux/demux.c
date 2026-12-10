@@ -2337,6 +2337,25 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
             in->demux_ts <= ds->force_read_until);
 }
 
+static bool interrupt_stream_read(void *ctx)
+{
+    return demux_read_interrupted(ctx);
+}
+
+static struct stream_read_interrupt set_stream_read_interrupt(
+    struct stream *stream, struct demuxer *demuxer)
+{
+    if (!stream)
+        return (struct stream_read_interrupt){0};
+
+    struct stream_read_interrupt previous = stream->read_interrupt;
+    stream->read_interrupt = (struct stream_read_interrupt){
+        .check = interrupt_stream_read,
+        .context = demuxer,
+    };
+    return previous;
+}
+
 // Returns true if there was "progress" (lock was released temporarily).
 static bool read_packet(struct demux_internal *in)
 {
@@ -2450,8 +2469,13 @@ static bool read_packet(struct demux_internal *in)
     struct demux_packet *pkt = NULL;
 
     bool eof = true;
-    if (demux->desc->read_packet && !demux_read_interrupted(demux))
+    if (demux->desc->read_packet && !demux_read_interrupted(demux)) {
+        struct stream *stream = demux->stream;
+        struct stream_read_interrupt previous = set_stream_read_interrupt(stream, demux);
         eof = !demux->desc->read_packet(demux, &pkt);
+        if (stream)
+            stream->read_interrupt = previous;
+    }
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
@@ -2644,9 +2668,14 @@ static void execute_seek(struct demux_internal *in)
     MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
 
     in->d_thread->seek_failed = false;
-    if (in->d_thread->desc->seek)
+    if (in->d_thread->desc->seek) {
+        struct stream *stream = in->d_thread->stream;
+        struct stream_read_interrupt previous = set_stream_read_interrupt(stream, in->d_thread);
         in->d_thread->desc->seek(in->d_thread, pts, flags);
-    if (in->d_thread->seek_failed)
+        if (stream)
+            stream->read_interrupt = previous;
+    }
+    if (in->d_thread->seek_failed && !demux_read_interrupted(in->d_thread))
         MP_WARN(in, "Low-level seek to %f failed.\n", pts);
 
     MP_VERBOSE(in, "seek done\n");

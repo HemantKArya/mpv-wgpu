@@ -30,20 +30,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install headless Vulkan/Mesa software driver (Lavapipe)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
-
       - name: Check workspace (all targets)
-        run: cargo check --workspace --all-targets
-
-      - name: Check mpv-wgpu minimal features
-        run: cargo check -p mpv-wgpu --no-default-features
+        run: cargo check --locked --workspace --all-targets
 
       - name: Run Rust workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   linux:
     name: Linux (${{ matrix.arch }})
@@ -81,11 +72,13 @@ jobs:
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
             libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
-            librubberband-dev libcdio-paranoia-dev
+            librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev
 
       - name: Configure & compile mpv + libmpv
         run: |
+          bash scripts/fetch-libplacebo.sh
           meson setup mpv/build mpv \
+            -Dlibplacebo:vulkan=disabled \
             --buildtype=release \
             -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
@@ -151,7 +144,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install -q pkgconf meson ninja ffmpeg libass luajit mujs \
+          brew install -q pkgconf meson ninja ffmpeg libass libplacebo vulkan-headers luajit mujs \
             little-cms2 jpeg-turbo uchardet libarchive libbluray libdvdnav rubberband zimg dylibbundler
 
       - name: Configure & compile mpv + libmpv
@@ -239,6 +232,8 @@ jobs:
             meson:p
             ninja:p
             pkgconf:p
+            libplacebo:p
+            vulkan-headers:p
             python:p
             rust:p
 
@@ -257,12 +252,12 @@ jobs:
         run: |
           PREFIX_WIN="$(cygpath -m "$PWD/win-prefix/${{ matrix.arch }}")"
           export MSYS2_ENV_CONV_EXCL="PKG_CONFIG_LIBDIR;PKG_CONFIG_PATH"
-          export PKG_CONFIG_LIBDIR="$PREFIX_WIN/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX_WIN/lib/pkgconfig"
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dstrip=true \
             --prefer-static \
+            -Dd3d11=enabled \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
             -Dcplayer=true \
@@ -350,7 +345,7 @@ jobs:
           )
 
           cat > release-notes.md <<'EOF'
-          # mpv-wgpu + libmpv Nightly Build
+          # mpvx + libmpv Nightly Build
 
           Automated rolling build from main branch containing both **standalone `mpv` executables** and **embeddable `libmpv` SDKs**.
 
@@ -384,7 +379,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: nightly
-          name: "mpv-wgpu Nightly Build"
+          name: "mpvx Nightly Build"
           prerelease: true
           make_latest: false
           body_path: release-notes.md

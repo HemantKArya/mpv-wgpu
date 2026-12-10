@@ -271,7 +271,12 @@ jobs:
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 
+          bash scripts/fetch-libplacebo.sh
           meson setup mpv/build mpv \
+            -Dforce_fallback_for=libplacebo \
+            -Dlibplacebo:vulkan=disabled \
+            -Dlibplacebo:opengl=enabled \
+            -Degl-android=enabled \
             --cross-file "$PREFIX/cross.meson" \
             --buildtype=release \
             -Dstrip=true \
@@ -288,7 +293,7 @@ jobs:
             -Djavascript=disabled \
             -Dmanpage-build=disabled \
             -Dc_args="-I$PREFIX/include -O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,-u,av_jni_set_java_vm"
+            -Dc_link_args="-L$PREFIX/lib -Wl,--gc-sections"
           meson compile -C mpv/build
           find mpv/build -maxdepth 1 -type f -name 'libmpv.so*' -exec "$TC/llvm-strip" --strip-unneeded {} +
           DYN_SYMS="$("$TC/llvm-nm" -D --defined-only mpv/build/libmpv.so)"

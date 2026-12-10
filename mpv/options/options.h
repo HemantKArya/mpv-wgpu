@@ -410,6 +410,8 @@ typedef struct MPOpts {
 
     struct clipboard_opts *clipboard_opts;
 
+    struct curl_opts *curl_opts;
+
     struct encode_opts *encode_opts;
 
     char *ipc_path;
@@ -417,13 +419,26 @@ typedef struct MPOpts {
 
     struct mp_resample_opts *resample_opts;
 
-    struct wgpu_opts *wgpu_opts;
+    struct ra_ctx_opts *ra_ctx_opts;
+    struct gl_video_opts *gl_video_opts;
+    struct gl_next_opts *gl_next_opts;
+    struct angle_opts *angle_opts;
+    struct opengl_opts *opengl_opts;
+    struct vulkan_opts *vulkan_opts;
+    struct vulkan_display_opts *vulkan_display_opts;
+    struct spirv_opts *spirv_opts;
+    struct d3d11_opts *d3d11_opts;
+    struct d3d11va_opts *d3d11va_opts;
     struct macos_opts *macos_opts;
+    struct drm_opts *drm_opts;
+    struct wingl_opts *wingl_opts;
     struct cuda_opts *cuda_opts;
     struct dvd_opts *dvd_opts;
     struct dvda_opts *dvda_opts;
+    struct vaapi_opts *vaapi_opts;
     struct sws_opts *sws_opts;
     struct zimg_opts *zimg_opts;
+    struct egl_opts *egl_opts;
 
     int cuda_device;
 } MPOpts;

@@ -11,7 +11,6 @@ import sys
 
 REQUIRED_EXPORTS = (
     "mpv_create",
-    "mpv_wgpu_version",
     "mpv_net_version",
 )
 
