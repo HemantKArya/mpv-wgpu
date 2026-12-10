@@ -1,14 +1,16 @@
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::UnixListener;
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
@@ -32,10 +34,12 @@ struct ClientHandle {
 
 pub type CommandHandler = Arc<dyn Fn(u64, String) + Send + Sync>;
 
-/// Multi-client async JSON IPC server over Unix domain sockets with strict
-/// per-client bounded queues so slow/stalled clients never block mpv's event loop.
+/// Multi-client async JSON IPC server (Unix domain sockets on Unix, loopback TCP on Windows)
+/// with strict per-client bounded queues so slow/stalled clients never block mpv's event loop.
 pub struct AsyncIpcServer {
+    #[cfg(unix)]
     socket_path: PathBuf,
+    bound_addr: String,
     clients: Arc<RwLock<HashMap<u64, Arc<ClientHandle>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -48,13 +52,30 @@ impl AsyncIpcServer {
         on_command: CommandHandler,
     ) -> Result<Self, IpcError> {
         let path = socket_path.as_ref().to_path_buf();
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
 
-        let listener = {
+        #[cfg(unix)]
+        let (listener, bound_addr) = {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
             let _guard = rt.enter();
-            UnixListener::bind(&path)?
+            let l = UnixListener::bind(&path)?;
+            (l, path.to_string_lossy().into_owned())
+        };
+
+        #[cfg(not(unix))]
+        let (listener, bound_addr) = {
+            let bind_str = path.to_string_lossy();
+            let std_listener = if bind_str.parse::<std::net::SocketAddr>().is_ok() {
+                std::net::TcpListener::bind(bind_str.as_ref())?
+            } else {
+                std::net::TcpListener::bind("127.0.0.1:0")?
+            };
+            std_listener.set_nonblocking(true)?;
+            let addr_str = std_listener.local_addr()?.to_string();
+            let _guard = rt.enter();
+            let l = TcpListener::from_std(std_listener)?;
+            (l, addr_str)
         };
 
         let clients: Arc<RwLock<HashMap<u64, Arc<ClientHandle>>>> =
@@ -131,10 +152,17 @@ impl AsyncIpcServer {
         });
 
         Ok(Self {
+            #[cfg(unix)]
             socket_path: path,
+            bound_addr,
             clients,
             shutdown_tx,
         })
+    }
+
+    /// Returns the socket path on Unix or the bound loopback TCP `host:port` on Windows.
+    pub fn bound_addr(&self) -> &str {
+        &self.bound_addr
     }
 
     pub fn send_to_client(&self, client_id: u64, json: String) -> Result<(), IpcError> {
@@ -190,6 +218,7 @@ impl AsyncIpcServer {
 impl Drop for AsyncIpcServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -198,6 +227,9 @@ impl Drop for AsyncIpcServer {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    #[cfg(not(unix))]
+    use tokio::net::TcpStream;
+    #[cfg(unix)]
     use tokio::net::UnixStream;
     use tokio::sync::oneshot;
 
@@ -219,8 +251,14 @@ mod tests {
         )
         .unwrap();
 
-        let stream = UnixStream::connect(&sock_path).await.unwrap();
-        let (r, mut w) = stream.into_split();
+        #[cfg(unix)]
+        let (r, mut w) = UnixStream::connect(&sock_path).await.unwrap().into_split();
+        #[cfg(not(unix))]
+        let (r, mut w) = TcpStream::connect(srv.bound_addr())
+            .await
+            .unwrap()
+            .into_split();
+
         w.write_all(b"{\"command\":[\"get_property\",\"pause\"]}\n")
             .await
             .unwrap();

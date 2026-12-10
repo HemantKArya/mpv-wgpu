@@ -47,14 +47,13 @@ jobs:
 
       - name: Package & verify mpvx-android-${{ matrix.abi }}.tar.gz
         run: |
-          git clone --depth 1 https://github.com/mpv-player/mpv.git mpv-upstream
           STAGE="$PWD/dist/mpvx-android-${{ matrix.abi }}"
           mkdir -p "$STAGE/lib" "$STAGE/include/mpv"
           cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"
-          cp mpv-upstream/include/mpv/*.h "$STAGE/include/mpv/"
+          cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
           cp include/mpvx.h "$STAGE/include/"
           tar -czf "mpvx-android-${{ matrix.abi }}.tar.gz" -C "$STAGE" .
-          ./scripts/verify-archive.sh "mpvx-android-${{ matrix.abi }}.tar.gz"
+          bash ./scripts/verify-archive.sh "mpvx-android-${{ matrix.abi }}.tar.gz" config/expected-symbols.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

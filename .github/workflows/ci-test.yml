@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -28,22 +28,52 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust workspace unit & integration tests
+      - name: Run Rust workspace unit tests
         run: cargo test --release --workspace --lib
 
       - name: Build mpvx-core staticlib
         run: cargo build --release -p mpvx-core
 
-      - name: Run C11 upstream symbol parity test (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Run C11 upstream symbol parity & native seek-preview tests (Linux)
+        if: runner.os == 'Linux'
         run: |
-          cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv/audio/filter \
-            mpv/stream/stream_mpvx.c \
-            mpv/stream/cookies_rust.c \
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            -DMPVX_STANDALONE_PARITY_TEST \
             mpv/audio/filter/af_scaletempo2_rust.c \
-            mpv/input/ipc_mpvx.c \
+            mpv/stream/cookies_rust.c \
             mpv/sub/filter_regex_rust.c \
-            mpv/tests/test_upstream_symbol_parity.c \
+            mpv/input/ipc_mpvx.c \
+            tests/test_upstream_symbol_parity.c \
             target/release/libmpvx_core.a \
             -lpthread -ldl -lm -o test_upstream_symbol_parity
           ./test_upstream_symbol_parity
+
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            mpv/player/seek_preview_native.c \
+            tests/test_native_seek_preview.c \
+            target/release/libmpvx_core.a \
+            -lpthread -ldl -lm -o test_native_seek_preview
+          ./test_native_seek_preview
+
+      - name: Run C11 upstream symbol parity & native seek-preview tests (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            -DMPVX_STANDALONE_PARITY_TEST \
+            mpv/audio/filter/af_scaletempo2_rust.c \
+            mpv/stream/cookies_rust.c \
+            mpv/sub/filter_regex_rust.c \
+            mpv/input/ipc_mpvx.c \
+            tests/test_upstream_symbol_parity.c \
+            target/release/libmpvx_core.a \
+            -framework Security -framework CoreFoundation -lpthread -lm \
+            -o test_upstream_symbol_parity
+          ./test_upstream_symbol_parity
+
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            mpv/player/seek_preview_native.c \
+            tests/test_native_seek_preview.c \
+            target/release/libmpvx_core.a \
+            -framework Security -framework CoreFoundation -lpthread -lm \
+            -o test_native_seek_preview
+          ./test_native_seek_preview

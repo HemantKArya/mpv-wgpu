@@ -363,10 +363,16 @@ async fn stress_cache_audio_parse_and_ipc() {
     .unwrap();
 
     // Connect 1 stalled client (never reads) + 5 active clients draining asynchronously
+    #[cfg(unix)]
     let _stalled = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    #[cfg(not(unix))]
+    let _stalled = tokio::net::TcpStream::connect(srv.bound_addr()).await.unwrap();
     let mut reader_tasks = Vec::new();
     for _ in 0..5 {
+        #[cfg(unix)]
         let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        #[cfg(not(unix))]
+        let mut s = tokio::net::TcpStream::connect(srv.bound_addr()).await.unwrap();
         reader_tasks.push(tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut sink = [0u8; 8192];
