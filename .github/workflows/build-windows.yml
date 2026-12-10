@@ -119,7 +119,6 @@ jobs:
       - name: Smoke test the packaged CLI and libmpv
         run: |
           python3 - "${{ matrix.arch }}" <<'PY'
-          import ctypes
           import os
           from pathlib import Path
           import subprocess
@@ -127,6 +126,22 @@ jobs:
           import tarfile
           import tempfile
           import zipfile
+
+          # Let Windows release the DLLs when the child exits, before cleanup.
+          check_sdk = """
+          import ctypes
+          import sys
+
+          load_library_search_dll_load_dir = 0x100
+          load_library_search_system32 = 0x800
+          libmpv = ctypes.WinDLL(
+              sys.argv[1],
+              winmode=load_library_search_dll_load_dir | load_library_search_system32,
+          )
+          libmpv.mpv_client_api_version.restype = ctypes.c_ulong
+          if libmpv.mpv_client_api_version() == 0:
+              raise RuntimeError("libmpv returned an invalid API version")
+          """
 
           arch = sys.argv[1]
           with tempfile.TemporaryDirectory() as temp:
@@ -137,18 +152,11 @@ jobs:
               with zipfile.ZipFile(f"dist/mpv-windows-{arch}.zip") as archive:
                   archive.extractall(cli)
 
-              # Restrict DLL lookup to the SDK directory and Windows system DLLs.
-              load_library_search_dll_load_dir = 0x100
-              load_library_search_system32 = 0x800
-              libmpv = ctypes.WinDLL(
-                  str(sdk / "bin" / "libmpv-2.dll"),
-                  winmode=load_library_search_dll_load_dir | load_library_search_system32,
-              )
-              libmpv.mpv_client_api_version.restype = ctypes.c_ulong
-              assert libmpv.mpv_client_api_version() > 0
-              ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(libmpv._handle))
-
               env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+              subprocess.run(
+                  [sys.executable, "-c", check_sdk, str(sdk / "bin" / "libmpv-2.dll")],
+                  env=env, check=True, timeout=30,
+              )
               subprocess.run(
                   [str(cli / "mpv.exe"), "--no-config", "--version"],
                   cwd=cli, env=env, check=True, timeout=30,
