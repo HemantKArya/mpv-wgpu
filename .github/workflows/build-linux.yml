@@ -51,13 +51,16 @@ jobs:
             libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
             libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
             librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev \
-            libxcb1-dev libx11-xcb-dev libxrandr-dev libshaderc-dev glslang-dev \
+            libxcb1-dev libx11-xcb-dev libffi-dev libexpat1-dev libxml2-dev libshaderc-dev glslang-dev \
             libsixel-dev libsdl2-dev libcurl4-openssl-dev libvulkan1
 
-      - name: Build Vulkan SDK
+      - name: Build Vulkan and Wayland dependencies
         run: |
-          bash scripts/build-linux-vulkan.sh "$RUNNER_TEMP/vulkan"
-          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/vulkan/lib/pkgconfig" >> "$GITHUB_ENV"
+          prefix="$RUNNER_TEMP/mpvx-graphics"
+          bash scripts/build-linux-graphics.sh "$prefix"
+          echo "MPVX_GRAPHICS_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$prefix/share/pkgconfig" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Configure & compile mpv + libmpv
         run: |
@@ -65,7 +68,7 @@ jobs:
           meson setup mpv/build mpv \
             -Dforce_fallback_for=libplacebo \
             -Dlibplacebo:vulkan=enabled \
-            -Dvulkan=enabled \
+            -D{vulkan,wayland,egl-wayland,dmabuf-wayland}=enabled \
             --buildtype=release \
             -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
@@ -79,11 +82,14 @@ jobs:
             -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs
-          mpv/build/mpv --no-config --gpu-api=help | grep -w vulkan
+          mpv/build/mpv --no-config --gpu-context=help | grep -w waylandvk
 
       - name: Strip & package SDK + CLI archives
         run: |
           find mpv/build -maxdepth 1 -type f \( -name 'libmpv.so*' -o -name 'mpv' \) -exec strip --strip-unneeded {} + || true
+          mkdir graphics-runtime
+          cp -L "$MPVX_GRAPHICS_PREFIX/lib/"libwayland-{client.so.0,cursor.so.0,egl.so.1} graphics-runtime/
+          strip --strip-unneeded graphics-runtime/*.so.*
           VER="${{ inputs.version || 'dev' }}"
           bash scripts/package-libmpv.sh \
             --platform linux \
@@ -91,11 +97,12 @@ jobs:
             --build-dir mpv/build \
             --out-dir dist \
             --version "$VER" \
+            --bundle-libs-dir graphics-runtime \
             --with-cli
           bash scripts/verify-archive.sh dist/libmpv-linux-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
           package="$(mktemp -d)"
           tar -xzf dist/mpv-linux-${{ matrix.arch }}.tar.gz -C "$package"
-          "$package/bin/mpv" --no-config --gpu-api=help | grep -w vulkan
+          "$package/bin/mpv" --no-config --gpu-context=help | grep -w waylandvk
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
