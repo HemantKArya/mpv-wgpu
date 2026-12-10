@@ -72,6 +72,7 @@ jobs:
           export PKG_CONFIG_PATH="$PREFIX_WIN/lib/pkgconfig"
           meson setup mpv/build mpv \
             --buildtype=release \
+            -Dprefer_static=false \
             -Dstrip=true \
             -Dd3d11=enabled \
             -Drust-target=${{ matrix.rust_target }} \
@@ -114,6 +115,45 @@ jobs:
             --bundle-libs-dir bundle-dlls \
             --with-cli
           bash scripts/verify-archive.sh dist/libmpv-windows-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+
+      - name: Smoke test the packaged CLI and libmpv
+        run: |
+          python3 - "${{ matrix.arch }}" <<'PY'
+          import ctypes
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import zipfile
+
+          arch = sys.argv[1]
+          with tempfile.TemporaryDirectory() as temp:
+              sdk = Path(temp) / "sdk"
+              cli = Path(temp) / "cli"
+              with tarfile.open(f"dist/libmpv-windows-{arch}.tar.gz") as archive:
+                  archive.extractall(sdk, filter="data")
+              with zipfile.ZipFile(f"dist/mpv-windows-{arch}.zip") as archive:
+                  archive.extractall(cli)
+
+              # Restrict DLL lookup to the SDK directory and Windows system DLLs.
+              load_library_search_dll_load_dir = 0x100
+              load_library_search_system32 = 0x800
+              libmpv = ctypes.WinDLL(
+                  str(sdk / "bin" / "libmpv-2.dll"),
+                  winmode=load_library_search_dll_load_dir | load_library_search_system32,
+              )
+              libmpv.mpv_client_api_version.restype = ctypes.c_ulong
+              assert libmpv.mpv_client_api_version() > 0
+              ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(libmpv._handle))
+
+              env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+              subprocess.run(
+                  [str(cli / "mpv.exe"), "--no-config", "--version"],
+                  cwd=cli, env=env, check=True, timeout=30,
+              )
+          PY
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

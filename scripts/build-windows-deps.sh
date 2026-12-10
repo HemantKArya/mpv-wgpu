@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# build-windows-deps.sh -- Build static C dependencies (FFmpeg + libass stack)
-# for self-contained single-DLL libmpv-2.dll on Windows (clang64 / clangarm64).
+# Build the static dependency prefix for mpvx on MSYS2 clang64 / clangarm64.
 
 set -euo pipefail
 
@@ -33,7 +32,7 @@ mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include"
 PREFIX_POSIX="$(cd "$PREFIX" && pwd)"
 PREFIX_WIN="$(cygpath -m "$PREFIX_POSIX")"
 
-if [ -f "$PREFIX_POSIX/.deps-built-v3" ]; then
+if [ -f "$PREFIX_POSIX/.deps-built-v4" ]; then
   echo "Cached static Windows deps already present in $PREFIX_WIN"
   exit 0
 fi
@@ -94,6 +93,43 @@ normalize_pc_files() {
   done
 }
 
+publish_static_pc_metadata() {
+  # These packages ship archives only. Expose their full link requirements to
+  # ordinary pkg-config consumers so system packages can still be linked shared.
+  for pc in "$PREFIX_POSIX"/lib/pkgconfig/*.pc; do
+    awk -v installed_prefix="$PREFIX_WIN" '
+      /^prefix=/ { print "prefix=${pcfiledir}/../.."; next }
+      {
+        while (sub(/\\$/, ""))
+          if (getline continuation > 0)
+            $0 = $0 continuation
+        # Some packages put the absolute prefix in libdir or includedir.
+        line = ""
+        while ((pos = index($0, installed_prefix "/")) > 0) {
+          line = line substr($0, 1, pos - 1) "${prefix}"
+          $0 = substr($0, pos + length(installed_prefix))
+        }
+        $0 = line $0
+      }
+      /^(Libs|Requires)(\.private)?:/ {
+        field = $0
+        sub(/:.*/, "", field)
+        sub(/^[^:]+:[[:space:]]*/, "")
+        if (length($0))
+          values[field] = values[field] (length(values[field]) ? " " : "") $0
+        next
+      }
+      { print }
+      END {
+        print "Libs: " values["Libs"] " " values["Libs.private"]
+        if (length(values["Requires"]) || length(values["Requires.private"]))
+          print "Requires: " values["Requires"] " " values["Requires.private"]
+      }
+    ' "$pc" > "$pc.tmp"
+    mv "$pc.tmp" "$pc"
+  done
+}
+
 echo "==> [1/13] zlib $ZLIB_VERSION"
 fetch_tar "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "zlib-${ZLIB_VERSION}.tar.gz"
 cmake -S "zlib-${ZLIB_VERSION}" -B "zlib-${ZLIB_VERSION}/build" -G Ninja \
@@ -140,6 +176,8 @@ meson setup "harfbuzz-${HARFBUZZ_VERSION}/build" "harfbuzz-${HARFBUZZ_VERSION}" 
   --prefix="$PREFIX_WIN" --libdir=lib --default-library=static --buildtype=release \
   -Dtests=disabled -Ddocs=disabled -Dutilities=disabled -Ddirectwrite=enabled
 ninja -C "harfbuzz-${HARFBUZZ_VERSION}/build" -j"$NPROC" install
+# DirectWrite shaping uses the Clang C++ runtime even when called from C.
+sed -i '/^Libs:/s/$/ -lc++/' "$PREFIX_POSIX/lib/pkgconfig/harfbuzz.pc"
 
 echo "==> [5/13] libunibreak $LIBUNIBREAK_VERSION"
 fetch_tar "https://github.com/adah1972/libunibreak/releases/download/libunibreak_6_1/libunibreak-${LIBUNIBREAK_VERSION}.tar.gz" "libunibreak-${LIBUNIBREAK_VERSION}.tar.gz"
@@ -292,15 +330,16 @@ mkdir -p ffmpeg-build
   make install
 )
 
-# Remove any accidental .la files and normalize all .pc prefixes to native Windows paths.
+# Keep only pkg-config metadata for these archives and make the prefix relocatable.
 rm -f "$PREFIX_POSIX"/lib/*.la
 normalize_pc_files
+publish_static_pc_metadata
 
 echo "==> Verifying pkg-config resolution for all static Windows deps"
-pkg-config --static --cflags --libs \
+pkg-config --cflags --libs \
   libavcodec libavfilter libavformat libavutil libswresample libswscale \
   libass freetype2 fribidi harfbuzz libunibreak dav1d lcms2 libjpeg uchardet lua52 mujs zlib >/dev/null
 
-touch "$PREFIX_POSIX/.deps-built-v3"
+touch "$PREFIX_POSIX/.deps-built-v4"
 rm -rf "$WORKDIR"
 echo "Static Windows dependencies built and verified cleanly in $PREFIX_WIN"
