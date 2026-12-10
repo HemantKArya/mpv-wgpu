@@ -825,47 +825,6 @@ local function add_single_video(json)
         end
     end
 
-    -- register seek-preview storyboard sprite sheets (e.g. YouTube sb0/sb1/sb2)
-    if type(json.formats) == "table" then
-        local best_sb = nil
-        local best_sb_w = -1
-        for _, track in ipairs(json.formats) do
-            local is_sb = (track.protocol == "mhtml") or
-                ((track.vcodec == "none" or not track.vcodec) and
-                 (track.acodec == "none" or not track.acodec) and
-                 type(track.fragments) == "table" and
-                 tonumber(track.rows) and tonumber(track.columns))
-            if is_sb and type(track.fragments) == "table" and #track.fragments > 0 and
-               tonumber(track.rows) and tonumber(track.columns) then
-                local tw = tonumber(track.width) or 160
-                if tw <= 320 and tw > best_sb_w then
-                    best_sb = track
-                    best_sb_w = tw
-                elseif not best_sb then
-                    best_sb = track
-                    best_sb_w = tw
-                end
-            end
-        end
-        if best_sb then
-            mp.commandv("seek-preview-storyboard", "clear")
-            local rows = math.floor(tonumber(best_sb.rows))
-            local cols = math.floor(tonumber(best_sb.columns))
-            local tw = math.floor(tonumber(best_sb.width) or 160)
-            local th = math.floor(tonumber(best_sb.height) or 90)
-            for _, frag in ipairs(best_sb.fragments) do
-                local furl = join_url(best_sb.fragment_base_url, frag)
-                if furl and url_is_safe(furl) then
-                    mp.commandv("seek-preview-storyboard", "add", furl,
-                        tostring(tonumber(frag.duration) or 0),
-                        tostring(rows), tostring(cols),
-                        tostring(tw), tostring(th))
-                end
-            end
-            msg.verbose("registered seek-preview storyboard (" .. tostring(#best_sb.fragments) .. " sheets)")
-        end
-    end
-
     -- add chapters
     if json.chapters then
         msg.debug("Adding pre-parsed chapters")

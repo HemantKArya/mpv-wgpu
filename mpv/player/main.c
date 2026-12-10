@@ -27,9 +27,6 @@
 
 #include <libplacebo/config.h>
 
-#include "mpv_net.h"
-#include "stream/stream_curl.h"
-
 #include "mpv_talloc.h"
 
 #include "misc/dispatch.h"
@@ -66,13 +63,14 @@
 #include "audio/out/ao.h"
 #include "misc/thread_tools.h"
 #include "sub/osd.h"
-#include "seek_preview.h"
 #include "video/out/vo.h"
 
 #include "core.h"
 #include "client.h"
 #include "command.h"
 #include "screenshot.h"
+
+#include "stream/stream_curl.h"
 
 static const char def_config[] =
 #include "etc/builtin.conf.inc"
@@ -166,7 +164,6 @@ void mp_print_version(struct mp_log *log, int always)
     if (strcmp(mpv_builddate, "UNKNOWN"))
         mp_msg(log, v, " built on %s\n", mpv_builddate);
     mp_msg(log, v, "libplacebo version: %s\n", PL_VERSION);
-    mp_msg(log, v, "mpv-net version: %s\n", mpv_net_version());
     check_library_versions(log, v);
     // Only in verbose mode.
     if (!always) {
@@ -191,8 +188,6 @@ void mp_destroy(struct MPContext *mpctx)
     // If it's still set here, it's an error.
     encode_lavc_free(mpctx->encode_lavc_ctx);
     mpctx->encode_lavc_ctx = NULL;
-
-    seek_preview_destroy(mpctx);
 
     command_uninit(mpctx);
     disc_nav_destroy(mpctx);

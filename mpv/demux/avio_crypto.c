@@ -18,11 +18,11 @@
 #include <string.h>
 
 #include <libavformat/avio.h>
+#include <libavutil/aes.h>
 #include <libavutil/error.h>
 #include <libavutil/mem.h>
 
 #include "avio_crypto.h"
-#include "mpv_net.h"
 
 #include "common/common.h"
 #include "misc/bstr.h"
@@ -37,7 +37,8 @@
 
 struct crypto_priv {
     AVIOContext *inner;
-    MpvNetAesCbc *cbc;
+    struct AVAES *aes;
+    uint8_t iv[BLOCKSIZE];
 
     // [0          .. plain_pos)  consumed plaintext (free space)
     // [plain_pos  .. plain_end)  plaintext to deliver
@@ -52,7 +53,7 @@ struct crypto_priv {
 static void priv_destructor(void *ptr)
 {
     struct crypto_priv *p = ptr;
-    mpv_net_aes_cbc_destroy(p->cbc);
+    av_free(p->aes);
 }
 
 static int crypto_read(void *opaque, uint8_t *buf, int size)
@@ -88,17 +89,15 @@ static int crypto_read(void *opaque, uint8_t *buf, int size)
         if (blocks <= 0)
             return AVERROR_EOF;
 
-        size_t decrypt_len = (size_t)blocks * BLOCKSIZE;
-        if (!mpv_net_aes_cbc_decrypt_blocks(p->cbc, p->buf, decrypt_len))
-            return AVERROR_INVALIDDATA;
-        p->plain_end = (int)decrypt_len;
+        av_aes_crypt(p->aes, p->buf, p->buf, blocks, p->iv, 1);
+        p->plain_end = blocks * BLOCKSIZE;
 
         // Final batch: drop PKCS#7 padding bytes from the tail.
         if (p->inner_eof && p->plain_end == p->ct_end) {
-            int32_t unpadded = mpv_net_aes_cbc_unpad_len(p->buf, (size_t)p->plain_end);
-            if (unpadded < 0)
+            int padding = p->buf[p->plain_end - 1];
+            if (padding < 1 || padding > BLOCKSIZE)
                 return AVERROR_INVALIDDATA;
-            p->plain_end = unpadded;
+            p->plain_end -= padding;
         }
     }
 
@@ -120,11 +119,16 @@ int mp_avio_crypto_open(AVIOContext **out_pb, AVIOContext *inner,
     talloc_set_destructor(p, priv_destructor);
 
     p->inner = inner;
-    p->cbc = mpv_net_aes_cbc_create(key.start, iv.start);
-    if (!p->cbc) {
+    p->aes = av_aes_alloc();
+    if (!p->aes) {
         r = AVERROR(ENOMEM);
         goto fail;
     }
+    if (av_aes_init(p->aes, key.start, BLOCKSIZE * 8, 1) < 0) {
+        r = AVERROR(EINVAL);
+        goto fail;
+    }
+    memcpy(p->iv, iv.start, BLOCKSIZE);
 
     avio_buf = av_malloc(AVIO_BUFFER_SIZE);
     if (!avio_buf) {

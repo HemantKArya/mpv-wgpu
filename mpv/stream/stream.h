@@ -108,43 +108,6 @@ enum stream_ctrl {
     STREAM_CTRL_NAV_DRAIN_ACK,       // flush done, release the held EOF
     STREAM_CTRL_GET_STREAMS,         // struct stream_streams_req*
     STREAM_CTRL_GET_SEGMENTS,        // struct stream_segments_req*
-    STREAM_CTRL_GET_FASTHTTP_STATS,  // struct stream_fasthttp_stats*
-    STREAM_CTRL_GET_ABR_VARIANTS,    // struct stream_abr_variants*
-    STREAM_CTRL_SET_ABR_VARIANT,     // int* (-1 = auto, >=0 = variant index)
-    STREAM_CTRL_UPDATE_URL,          // const char* (new refreshed URL)
-};
-
-#define STREAM_MAX_ABR_VARIANTS 32
-
-struct stream_abr_variant_info {
-    uint64_t bandwidth_bps;
-    uint32_t width;
-    uint32_t height;
-    double frame_rate;
-};
-
-struct stream_abr_variants {
-    int num_variants;
-    int current_variant;
-    struct stream_abr_variant_info variants[STREAM_MAX_ABR_VARIANTS];
-};
-
-struct stream_fasthttp_stats {
-    uint64_t bytes_downloaded;
-    uint64_t cache_hits;
-    uint64_t bandwidth_bps;
-    uint32_t active_requests;
-    uint32_t retries;
-    uint32_t seeks;
-    int32_t current_variant;
-    uint64_t cached_ram_bytes;
-    uint64_t cached_disk_bytes;
-    uint64_t cached_range_start;
-    uint64_t cached_range_end;
-    uint32_t reconnects;
-    uint32_t stall_recoveries;
-    uint32_t url_refreshes;
-    bool is_sequential_seekable;
 };
 
 // Fetch the still image that a disc (DVD-Audio ASVS) associates with the given
@@ -330,17 +293,11 @@ typedef struct stream_info_st {
                         // is set, or the stream's open() function handles it
 } stream_info_t;
 
-struct stream_read_interrupt {
-    bool (*check)(void *context);
-    void *context;
-};
-
 typedef struct stream {
     const struct stream_info_st *info;
 
     // Read
     int (*fill_buffer)(struct stream *s, void *buffer, int max_len);
-    struct stream_read_interrupt read_interrupt;
     // Write
     int (*write_buffer)(struct stream *s, void *buffer, int len);
     // Seek
@@ -354,7 +311,6 @@ typedef struct stream {
 
     int64_t pos;
     int eof; // valid only after read calls that returned a short result
-    bool read_error; // true if the last unbuffered fill_buffer failed (< 0)
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc

@@ -1,79 +1,68 @@
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Default)]
-pub struct DynamicLineBuf {
-    buf: Vec<u8>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistEntry {
+    pub uri: String,
+    pub title: Option<String>,
+    pub duration_secs: Option<i64>,
 }
 
-impl DynamicLineBuf {
-    pub fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(4096),
-        }
-    }
+/// Safe M3U / M3U8 playlist parser.
+pub fn parse_m3u(content: &str) -> Vec<PlaylistEntry> {
+    let mut entries = Vec::new();
+    let mut pending_title: Option<String> = None;
+    let mut pending_duration: Option<i64> = None;
 
-    pub fn clear(&mut self) {
-        self.buf.clear();
-    }
-
-    pub fn push_bytes(&mut self, data: &[u8]) -> Result<(), ()> {
-        if data.contains(&0) {
-            return Err(());
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
         }
-        if self.buf.len().saturating_add(data.len()) > MAX_LINE_BYTES {
-            return Err(());
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
-    }
-
-    /// Reads UTF-16 code units incrementally (`big_endian == true` for UTF-16BE),
-    /// encoding into UTF-8. Rejects embedded NULs and returns `Ok(true)` if `\n` reached.
-    pub fn push_utf16_unit(&mut self, unit: u16, pending_hi: &mut Option<u16>) -> Result<bool, ()> {
-        let ch = if let Some(hi) = pending_hi.take() {
-            if !(0xDC00..=0xDFFF).contains(&unit) {
-                return Err(());
+        if let Some(inf) = line.strip_prefix("#EXTINF:") {
+            if let Some((dur, title)) = inf.split_once(',') {
+                pending_duration = dur.trim().parse::<f64>().ok().map(|d| d as i64);
+                let t = title.trim();
+                pending_title = if t.is_empty() { None } else { Some(t.to_string()) };
             }
-            let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
-            char::from_u32(cp).ok_or(())?
-        } else if (0xD800..=0xDBFF).contains(&unit) {
-            *pending_hi = Some(unit);
-            return Ok(false);
-        } else {
-            char::from_u32(unit as u32).ok_or(())?
-        };
-        if ch == '\0' {
-            return Err(());
+            continue;
         }
-        let mut tmp = [0u8; 4];
-        let enc = ch.encode_utf8(&mut tmp);
-        if self.buf.len().saturating_add(enc.len()) > MAX_LINE_BYTES {
-            return Err(());
+        if line.starts_with('#') {
+            continue;
         }
-        self.buf.extend_from_slice(enc.as_bytes());
-        Ok(ch == '\n')
+        entries.push(PlaylistEntry {
+            uri: line.to_string(),
+            title: pending_title.take(),
+            duration_secs: pending_duration.take(),
+        });
     }
-
-    pub fn finalize_line(&mut self) -> (&[u8], usize) {
-        if self.buf.last() == Some(&b'\n') {
-            self.buf.pop();
-        }
-        (self.buf.as_slice(), self.buf.len())
-    }
+    entries
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Safe PLS playlist parser.
+pub fn parse_pls(content: &str) -> Vec<PlaylistEntry> {
+    let mut files = std::collections::BTreeMap::<u32, String>::new();
+    let mut titles = std::collections::BTreeMap::<u32, String>::new();
+    let mut lengths = std::collections::BTreeMap::<u32, i64>::new();
 
-    #[test]
-    fn dynamic_line_long_and_utf16() {
-        let mut lb = DynamicLineBuf::new();
-        let big = vec![b'a'; 3_000_000];
-        lb.push_bytes(&big).unwrap();
-        lb.push_bytes(b"\n").unwrap();
-        let (s, len) = lb.finalize_line();
-        assert_eq!(len, 3_000_000);
-        assert_eq!(s.len(), 3_000_000);
+    for line in content.lines().map(str::trim) {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if let Some(num) = kl.strip_prefix("file").and_then(|s| s.parse::<u32>().ok()) {
+            files.insert(num, val.to_string());
+        } else if let Some(num) = kl.strip_prefix("title").and_then(|s| s.parse::<u32>().ok()) {
+            titles.insert(num, val.to_string());
+        } else if let Some(num) = kl.strip_prefix("length").and_then(|s| s.parse::<u32>().ok()) {
+            if let Ok(d) = val.parse::<i64>() {
+                lengths.insert(num, d);
+            }
+        }
     }
+
+    files
+        .into_iter()
+        .map(|(idx, uri)| PlaylistEntry {
+            uri,
+            title: titles.remove(&idx),
+            duration_secs: lengths.remove(&idx),
+        })
+        .collect()
 }

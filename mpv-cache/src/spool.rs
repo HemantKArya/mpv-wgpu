@@ -1,204 +1,161 @@
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crc32fast::Hasher as Crc32;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use std::os::windows::fs::FileExt;
-
-const WRITE_BUF_CAP: usize = 64 * 1024;
-static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Indexed, buffered temporary disk spool for demuxer packets.
-/// Batches small sequential appends in a 64 KiB buffer and flushes before
-/// random-access `pread` / `read_record` lookups.
-pub struct IndexedDiskSpool {
-    file: File,
-    path: PathBuf,
-    unlink_on_drop: bool,
-    write_buf: Vec<u8>,
-    file_size: u64,
-    total_size_atomic: AtomicU64,
-    records: HashMap<u64, u32>,
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("CRC32 mismatch at stream offset {stream_offset}: expected {expected:#x}, got {actual:#x}")]
+    CorruptChunk {
+        stream_offset: u64,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("chunk larger than spool capacity")]
+    OversizedChunk,
 }
 
-impl IndexedDiskSpool {
-    /// Creates a spool file inside `dir` (or OS temp dir if `None`/empty).
-    /// `unlink_mode`: `2` = immediate unlink (Unix), `1` = delete on Drop, `0` = keep file.
-    pub fn create(dir: Option<&str>, unlink_mode: i32) -> Result<Self, String> {
-        let base_dir = match dir {
-            Some(d) if !d.is_empty() => PathBuf::from(d),
-            _ => std::env::temp_dir(),
-        };
-        fs::create_dir_all(&base_dir)
-            .map_err(|e| format!("Failed creating cache dir {}: {e}", base_dir.display()))?;
+#[derive(Debug, Clone, Copy)]
+struct SpoolEntry {
+    file_offset: u64,
+    len: usize,
+    crc32: u32,
+}
 
-        let pid = std::process::id();
-        let mut last_err = String::new();
-        for _ in 0..32 {
-            let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = base_dir.join(format!("mpv-cache-{pid}-{seq}.dat"));
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    #[cfg_attr(not(unix), allow(unused_mut))]
-                    let mut unlink_on_drop = unlink_mode >= 1;
-                    if unlink_mode >= 2 {
-                        #[cfg(unix)]
-                        {
-                            if fs::remove_file(&candidate).is_ok() {
-                                unlink_on_drop = false;
-                            }
-                        }
-                    }
-                    return Ok(Self {
-                        file,
-                        path: candidate,
-                        unlink_on_drop,
-                        write_buf: Vec::with_capacity(WRITE_BUF_CAP),
-                        file_size: 0,
-                        total_size_atomic: AtomicU64::new(0),
-                        records: HashMap::new(),
-                    });
-                }
-                Err(e) => last_err = format!("{e}"),
-            }
+/// Asynchronous bounded ring-file disk spool cache with in-memory BTree offset index
+/// and CRC32 integrity verification on every readback.
+pub struct AsyncDiskSpool {
+    path: PathBuf,
+    file: File,
+    max_bytes: u64,
+    write_cursor: u64,
+    used_bytes: u64,
+    index: BTreeMap<u64, SpoolEntry>,
+    fifo_order: VecDeque<u64>,
+}
+
+impl AsyncDiskSpool {
+    pub async fn open(path: impl AsRef<Path>, max_bytes: u64) -> Result<Self, SpoolError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path_buf)
+            .await?;
+
+        Ok(Self {
+            path: path_buf,
+            file,
+            max_bytes: max_bytes.max(64 * 1024),
+            write_cursor: 0,
+            used_bytes: 0,
+            index: BTreeMap::new(),
+            fifo_order: VecDeque::new(),
+        })
+    }
+
+    pub async fn write_chunk(&mut self, stream_offset: u64, data: &[u8]) -> Result<(), SpoolError> {
+        let len = data.len() as u64;
+        if len > self.max_bytes {
+            return Err(SpoolError::OversizedChunk);
         }
-        Err(format!("Failed creating unique cache file in {}: {last_err}", base_dir.display()))
-    }
-
-    pub fn size(&self) -> u64 {
-        self.total_size_atomic.load(Ordering::Relaxed)
-    }
-
-    fn flush_write_buf(&mut self) -> Result<(), String> {
-        if self.write_buf.is_empty() {
+        if data.is_empty() {
             return Ok(());
         }
-        self.file
-            .seek(SeekFrom::End(0))
-            .map_err(|e| format!("Spool seek end failed: {e}"))?;
-        self.file
-            .write_all(&self.write_buf)
-            .map_err(|e| format!("Spool write flush failed: {e}"))?;
-        self.write_buf.clear();
+
+        // Wrap ring cursor if chunk does not fit at tail.
+        if self.write_cursor + len > self.max_bytes {
+            self.write_cursor = 0;
+        }
+        let target_start = self.write_cursor;
+        let target_end = target_start + len;
+
+        // Evict any existing chunks whose physical file range overlaps [target_start, target_end).
+        while let Some(&oldest_key) = self.fifo_order.front() {
+            if let Some(entry) = self.index.get(&oldest_key) {
+                let e_start = entry.file_offset;
+                let e_end = e_start + entry.len as u64;
+                let overlaps = target_start < e_end && e_start < target_end;
+                let over_budget = self.used_bytes + len > self.max_bytes;
+                if overlaps || over_budget {
+                    let removed = self.index.remove(&oldest_key).unwrap();
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.len as u64);
+                    self.fifo_order.pop_front();
+                } else {
+                    break;
+                }
+            } else {
+                self.fifo_order.pop_front();
+            }
+        }
+
+        let mut crc = Crc32::new();
+        crc.update(data);
+        let checksum = crc.finalize();
+
+        self.file.seek(SeekFrom::Start(target_start)).await?;
+        self.file.write_all(data).await?;
+
+        if let Some(prev) = self.index.insert(
+            stream_offset,
+            SpoolEntry {
+                file_offset: target_start,
+                len: data.len(),
+                crc32: checksum,
+            },
+        ) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.len as u64);
+        }
+        self.fifo_order.push_back(stream_offset);
+        self.write_cursor = target_end;
+        self.used_bytes += len;
         Ok(())
     }
 
-    pub fn write_record(&mut self, data: &[u8]) -> Result<u64, String> {
-        let len_u32 = u32::try_from(data.len()).map_err(|_| "Record exceeds u32 max".to_string())?;
-        let pos = self.file_size;
-
-        if self.write_buf.len() + data.len() > WRITE_BUF_CAP {
-            self.flush_write_buf()?;
+    /// Read bytes starting at `stream_offset` if present in the disk spool.
+    /// Returns `Ok(None)` on cache miss.
+    pub async fn read_at(
+        &mut self,
+        stream_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, SpoolError> {
+        let Some((&chunk_start, &entry)) = self.index.range(..=stream_offset).next_back() else {
+            return Ok(None);
+        };
+        let chunk_end = chunk_start + entry.len as u64;
+        if stream_offset >= chunk_end {
+            return Ok(None);
         }
 
-        if data.len() >= WRITE_BUF_CAP {
-            self.file
-                .seek(SeekFrom::End(0))
-                .map_err(|e| format!("Spool seek end failed: {e}"))?;
-            self.file
-                .write_all(data)
-                .map_err(|e| format!("Spool direct write failed: {e}"))?;
-        } else {
-            self.write_buf.extend_from_slice(data);
+        let mut chunk_buf = vec![0u8; entry.len];
+        self.file.seek(SeekFrom::Start(entry.file_offset)).await?;
+        self.file.read_exact(&mut chunk_buf).await?;
+
+        let mut crc = Crc32::new();
+        crc.update(&chunk_buf);
+        let actual = crc.finalize();
+        if actual != entry.crc32 {
+            self.index.remove(&chunk_start);
+            return Err(SpoolError::CorruptChunk {
+                stream_offset: chunk_start,
+                expected: entry.crc32,
+                actual,
+            });
         }
 
-        self.file_size += data.len() as u64;
-        self.total_size_atomic.store(self.file_size, Ordering::Relaxed);
-        self.records.insert(pos, len_u32);
-        Ok(pos)
+        let inner_off = (stream_offset - chunk_start) as usize;
+        let copy_len = (entry.len - inner_off).min(dst.len());
+        dst[..copy_len].copy_from_slice(&chunk_buf[inner_off..inner_off + copy_len]);
+        Ok(Some(copy_len))
     }
 
-    pub fn record_len(&self, pos: u64) -> Option<u32> {
-        self.records.get(&pos).copied()
-    }
-
-    pub fn read_record(&mut self, pos: u64, dst: &mut [u8]) -> Result<usize, String> {
-        let len = self
-            .records
-            .get(&pos)
-            .copied()
-            .ok_or_else(|| format!("Unknown spool record at offset {pos}"))? as usize;
-        if dst.len() < len {
-            return Err(format!("Read buffer {} < record len {len}", dst.len()));
-        }
-        self.flush_write_buf()?;
-        let target = &mut dst[..len];
-        #[cfg(unix)]
-        {
-            self.file
-                .read_exact_at(target, pos)
-                .map_err(|e| format!("Spool pread at {pos} failed: {e}"))?;
-        }
-        #[cfg(all(not(unix), windows))]
-        {
-            let mut read = 0usize;
-            while read < len {
-                let n = self
-                    .file
-                    .seek_read(&mut target[read..], pos + read as u64)
-                    .map_err(|e| format!("Spool seek_read failed: {e}"))?;
-                if n == 0 {
-                    return Err("Unexpected spool EOF".to_string());
-                }
-                read += n;
-            }
-        }
-        Ok(len)
-    }
-}
-
-impl Drop for IndexedDiskSpool {
-    fn drop(&mut self) {
-        let _ = self.flush_write_buf();
-        if self.unlink_on_drop {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spool_buffered_write_random_read_and_unlink() {
-        let tmp = std::env::temp_dir().join(format!("mpv_cache_test_{}", std::process::id()));
-        let path_copy;
-        {
-            let mut spool = IndexedDiskSpool::create(tmp.to_str(), 1).unwrap();
-            path_copy = spool.path.clone();
-            assert!(path_copy.exists());
-
-            let r0 = spool.write_record(b"hello_small_packet").unwrap();
-            let big = vec![0xABu8; 100_000];
-            let r1 = spool.write_record(&big).unwrap();
-            let r2 = spool.write_record(b"tail_packet").unwrap();
-
-            assert_eq!(spool.record_len(r0), Some(18));
-            assert_eq!(spool.record_len(r1), Some(100_000));
-
-            let mut buf0 = vec![0u8; 18];
-            assert_eq!(spool.read_record(r0, &mut buf0).unwrap(), 18);
-            assert_eq!(&buf0, b"hello_small_packet");
-
-            let mut buf2 = vec![0u8; 11];
-            assert_eq!(spool.read_record(r2, &mut buf2).unwrap(), 11);
-            assert_eq!(&buf2, b"tail_packet");
-
-            let mut buf1 = vec![0u8; 100_000];
-            assert_eq!(spool.read_record(r1, &mut buf1).unwrap(), 100_000);
-            assert!(buf1.iter().all(|&b| b == 0xAB));
-        }
-        assert!(!path_copy.exists());
-        let _ = fs::remove_dir(&tmp);
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }

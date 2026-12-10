@@ -1,0 +1,89 @@
+name: Build Linux (mpv + libmpv + mpvx)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  RUSTFLAGS: "--cfg reqwest_unstable"
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install mpv build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config git \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
+            libswscale-dev libswresample-dev libass-dev libplacebo-dev \
+            libluajit-5.1-dev libdrm-dev libgbm-dev libwayland-dev \
+            wayland-protocols libvulkan-dev libpipewire-0.3-dev libpulse-dev \
+            libasound2-dev libx11-dev libxext-dev libxrandr-dev libxscrnsaver-dev
+
+      - name: Build libmpvx_core.a (release-small)
+        run: cargo build --profile release-small -p mpvx-core
+
+      - name: Clone upstream mpv, remove legacy C modules, and apply mpvx overlay
+        run: |
+          git clone --depth 1 https://github.com/mpv-player/mpv.git mpv-upstream
+          cd mpv-upstream
+          git rm -f audio/filter/af_scaletempo2_internals.c audio/filter/af_scaletempo2_internals.h \
+                    input/ipc-unix.c sub/filter_regex.c stream/cookies.c
+          cp ../include/mpvx.h include/mpvx.h
+          cp ../mpv/audio/filter/af_scaletempo2_internals.h audio/filter/af_scaletempo2_internals.h
+          cp ../mpv/audio/filter/af_scaletempo2_rust.c audio/filter/af_scaletempo2_rust.c
+          cp ../mpv/stream/stream_mpvx.c stream/stream_mpvx.c
+          cp ../mpv/stream/cookies_rust.c stream/cookies_rust.c
+          cp ../mpv/input/ipc_mpvx.c input/ipc_mpvx.c
+          cp ../mpv/sub/filter_regex_rust.c sub/filter_regex_rust.c
+          cp ../mpv/player/seek_preview_native.h player/seek_preview_native.h
+          cp ../mpv/player/seek_preview_native.c player/seek_preview_native.c
+          git apply ../mpv/mpvx_legacy_replacement.patch
+
+      - name: Configure and compile mpv + libmpv with Meson
+        run: |
+          meson setup mpv-upstream/build mpv-upstream \
+            --buildtype=release \
+            -Dlibmpv=true \
+            -Dcplayer=true \
+            -Dmpvx_libdir="$PWD/target/release-small"
+          ninja -C mpv-upstream/build
+
+      - name: Package & verify mpvx-linux-${{ matrix.arch }}.tar.gz
+        run: |
+          STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
+          cp mpv-upstream/build/mpv "$STAGE/bin/mpv"
+          cp -P mpv-upstream/build/libmpv.so* "$STAGE/lib/"
+          cp target/release-small/libmpvx_core.a "$STAGE/lib/"
+          cp mpv-upstream/include/mpv/*.h "$STAGE/include/mpv/"
+          cp include/mpvx.h "$STAGE/include/"
+          strip --strip-unneeded "$STAGE/bin/mpv" || true
+          tar -czf "mpvx-linux-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
+          ./scripts/verify-archive.sh "mpvx-linux-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-linux-${{ matrix.arch }}
+          path: mpvx-linux-${{ matrix.arch }}.tar.gz

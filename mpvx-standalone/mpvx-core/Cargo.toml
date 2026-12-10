@@ -1,0 +1,24 @@
+[package]
+name = "mpvx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mpvx_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tokio.workspace = true
+parking_lot.workspace = true
+mpv-net = { path = "../mpv-net" }
+mpv-cache = { path = "../mpv-cache" }
+mpv-audio = { path = "../mpv-audio" }
+mpv-parse = { path = "../mpv-parse" }
+mpv-ipc = { path = "../mpv-ipc" }
+
+[dev-dependencies]
+crc32fast.workspace = true
+url.workspace = true
+aes.workspace = true
+cbc.workspace = true

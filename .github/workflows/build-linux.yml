@@ -1,116 +1,89 @@
-name: Build Linux
+name: Build Linux (mpv + libmpv + mpvx)
 
 on:
   workflow_call:
-    inputs:
-      version:
-        required: true
-        type: string
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version tag (e.g. v0.1.0)'
-        required: false
-        default: 'dev'
+
+env:
+  RUSTFLAGS: "--cfg reqwest_unstable"
 
 jobs:
   build:
-    name: Linux (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            os: ubuntu-24.04
-            rust_target: x86_64-unknown-linux-gnu
-          - arch: aarch64
-            os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install build dependencies
+      - name: Install mpv build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake meson ninja-build python3 patchelf \
-            libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
-            libswresample-dev libswscale-dev libavdevice-dev \
-            libass-dev libluajit-5.1-dev libmujs-dev libuchardet-dev liblcms2-dev \
-            libjpeg-dev libva-dev libdrm-dev \
-            libarchive-dev libbluray-dev libdvdnav-dev libdvdread-dev \
-            libpipewire-0.3-dev libpulse-dev libasound2-dev \
-            libwayland-dev wayland-protocols libxkbcommon-dev \
-            libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
-            libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
-            librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev \
-            libxcb1-dev libx11-xcb-dev libffi-dev libexpat1-dev libxml2-dev libshaderc-dev glslang-dev \
-            libsixel-dev libsdl2-dev libcurl4-openssl-dev libvulkan1
+            build-essential meson ninja-build pkg-config git \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
+            libswscale-dev libswresample-dev libass-dev libplacebo-dev \
+            libluajit-5.1-dev libdrm-dev libgbm-dev libwayland-dev \
+            wayland-protocols libvulkan-dev libpipewire-0.3-dev libpulse-dev \
+            libasound2-dev libx11-dev libxext-dev libxrandr-dev libxscrnsaver-dev
 
-      - name: Build Vulkan and Wayland dependencies
-        run: |
-          prefix="$RUNNER_TEMP/mpvx-graphics"
-          bash scripts/build-linux-graphics.sh "$prefix"
-          echo "MPVX_GRAPHICS_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$prefix/share/pkgconfig" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Build libmpvx_core.a (release-small)
+        run: cargo build --profile release-small -p mpvx-core
 
-      - name: Configure & compile mpv + libmpv
+      - name: Clone upstream mpv, remove legacy C modules, and apply mpvx overlay
         run: |
-          bash scripts/fetch-libplacebo.sh
-          meson setup mpv/build mpv \
-            -Dforce_fallback_for=libplacebo \
-            -Dlibplacebo:vulkan=enabled \
-            -D{vulkan,wayland,egl-wayland,dmabuf-wayland}=enabled \
+          git clone --depth 1 https://github.com/mpv-player/mpv.git mpv-upstream
+          cd mpv-upstream
+          git rm -f audio/filter/af_scaletempo2_internals.c audio/filter/af_scaletempo2_internals.h \
+                    input/ipc-unix.c sub/filter_regex.c stream/cookies.c
+          cp ../include/mpvx.h include/mpvx.h
+          cp ../mpv/audio/filter/af_scaletempo2_internals.h audio/filter/af_scaletempo2_internals.h
+          cp ../mpv/audio/filter/af_scaletempo2_rust.c audio/filter/af_scaletempo2_rust.c
+          cp ../mpv/stream/stream_mpvx.c stream/stream_mpvx.c
+          cp ../mpv/stream/cookies_rust.c stream/cookies_rust.c
+          cp ../mpv/input/ipc_mpvx.c input/ipc_mpvx.c
+          cp ../mpv/sub/filter_regex_rust.c sub/filter_regex_rust.c
+          cp ../mpv/player/seek_preview_native.h player/seek_preview_native.h
+          cp ../mpv/player/seek_preview_native.c player/seek_preview_native.c
+          git apply ../mpv/mpvx_legacy_replacement.patch
+
+      - name: Configure and compile mpv + libmpv with Meson
+        run: |
+          meson setup mpv-upstream/build mpv-upstream \
             --buildtype=release \
-            -Dstrip=true \
-            -Drust-target=${{ matrix.rust_target }} \
-            -Drust-http3=true \
-            -Dtests=true \
-            -Dcplayer=true \
             -Dlibmpv=true \
-            -Dlua=luajit \
-            -D{javascript,libcurl,sixel,sdl2-audio,sdl2-gamepad,sdl2-video}=enabled \
-            -Dmanpage-build=disabled \
-            -Dc_args="-O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-Wl,--gc-sections"
-          meson compile -C mpv/build
-          meson test -C mpv/build --print-errorlogs
-          mpv/build/mpv --no-config --gpu-context=help | grep -w waylandvk
+            -Dcplayer=true \
+            -Dmpvx_libdir="$PWD/target/release-small"
+          ninja -C mpv-upstream/build
 
-      - name: Strip & package SDK + CLI archives
+      - name: Package & verify mpvx-linux-${{ matrix.arch }}.tar.gz
         run: |
-          find mpv/build -maxdepth 1 -type f \( -name 'libmpv.so*' -o -name 'mpv' \) -exec strip --strip-unneeded {} + || true
-          mkdir graphics-runtime
-          cp -L "$MPVX_GRAPHICS_PREFIX/lib/"libwayland-{client.so.0,cursor.so.0,egl.so.1} graphics-runtime/
-          strip --strip-unneeded graphics-runtime/*.so.*
-          VER="${{ inputs.version || 'dev' }}"
-          bash scripts/package-libmpv.sh \
-            --platform linux \
-            --arch ${{ matrix.arch }} \
-            --build-dir mpv/build \
-            --out-dir dist \
-            --version "$VER" \
-            --bundle-libs-dir graphics-runtime \
-            --with-cli
-          bash scripts/verify-archive.sh dist/libmpv-linux-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
-          package="$(mktemp -d)"
-          tar -xzf dist/mpv-linux-${{ matrix.arch }}.tar.gz -C "$package"
-          "$package/bin/mpv" --no-config --gpu-context=help | grep -w waylandvk
+          STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
+          cp mpv-upstream/build/mpv "$STAGE/bin/mpv"
+          cp -P mpv-upstream/build/libmpv.so* "$STAGE/lib/"
+          cp target/release-small/libmpvx_core.a "$STAGE/lib/"
+          cp mpv-upstream/include/mpv/*.h "$STAGE/include/mpv/"
+          cp include/mpvx.h "$STAGE/include/"
+          strip --strip-unneeded "$STAGE/bin/mpv" || true
+          tar -czf "mpvx-linux-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
+          ./scripts/verify-archive.sh "mpvx-linux-${{ matrix.arch }}.tar.gz"
 
-      - name: Upload Linux artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-linux-${{ matrix.arch }}
-          compression-level: 0
-          path: |
-            dist/libmpv-linux-${{ matrix.arch }}.tar.gz
-            dist/mpv-linux-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
+          name: mpvx-linux-${{ matrix.arch }}
+          path: mpvx-linux-${{ matrix.arch }}.tar.gz

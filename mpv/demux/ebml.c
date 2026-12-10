@@ -29,7 +29,6 @@
 #include <libavutil/intfloat.h>
 #include <libavutil/common.h>
 #include "mpv_talloc.h"
-#include "mpv_parse.h"
 #include "ebml.h"
 #include "stream/stream.h"
 #include "common/common.h"
@@ -55,62 +54,108 @@ bool ebml_is_mkv_level1_id(uint32_t id)
     }
 }
 
+/*
+ * Read: the element content data ID.
+ * Return: the ID.
+ */
 uint32_t ebml_read_id(stream_t *s)
 {
-    uint8_t buf[4];
-    int avail = stream_read_peek(s, buf, sizeof(buf));
-    uint32_t id = EBML_ID_INVALID;
-    int32_t len = 0;
-    if (avail <= 0 || !mpv_parse_ebml_id(buf, (size_t)avail, &id, &len) || len <= 0)
+    int i, len_mask = 0x80;
+    uint32_t id;
+
+    for (i = 0, id = stream_read_char(s); i < 4 && !(id & len_mask); i++)
+        len_mask >>= 1;
+    if (i >= 4)
         return EBML_ID_INVALID;
-    stream_seek_skip(s, stream_tell(s) + len);
+    while (i--)
+        id = (id << 8) | stream_read_char(s);
     return id;
 }
 
+/*
+ * Read: element content length.
+ */
 uint64_t ebml_read_length(stream_t *s)
 {
-    uint8_t buf[8];
-    int avail = stream_read_peek(s, buf, sizeof(buf));
-    uint64_t val = EBML_UINT_INVALID;
-    int32_t len = 0;
-    if (avail <= 0 || !mpv_parse_ebml_length(buf, (size_t)avail, &val, &len) || len <= 0)
+    int byte = stream_read_char(s);
+    if (byte == STREAM_EOF || byte < 1)
         return EBML_UINT_INVALID;
-    stream_seek_skip(s, stream_tell(s) + len);
-    return val;
+
+    uint8_t leading_zeros = 7 - mp_log2((uint8_t)byte);
+    uint64_t len = (uint8_t)byte & ((1 << (8 - leading_zeros - 1)) - 1);
+    for (uint8_t i = 0; i < leading_zeros; ++i) {
+        byte = stream_read_char(s);
+        if (byte == STREAM_EOF)
+            return EBML_UINT_INVALID;
+        len = (len << 8) | (uint8_t)byte;
+    }
+
+    return len;
 }
 
+/*
+ * Read a variable length signed int.
+ */
 int64_t ebml_read_signed_length(stream_t *s)
 {
-    uint8_t buf[8];
-    int avail = stream_read_peek(s, buf, sizeof(buf));
-    int64_t val = EBML_INT_INVALID;
-    int32_t len = 0;
-    if (avail <= 0 || !mpv_parse_ebml_signed_length(buf, (size_t)avail, &val, &len) || len <= 0)
+    uint64_t unum;
+    int l;
+
+    /* read as unsigned number first */
+    uint64_t offset = stream_tell(s);
+    unum = ebml_read_length(s);
+    if (unum == EBML_UINT_INVALID)
         return EBML_INT_INVALID;
-    stream_seek_skip(s, stream_tell(s) + len);
-    return val;
+    l = stream_tell(s) - offset;
+
+    return unum - ((1LL << ((7 * l) - 1)) - 1);
 }
 
+/*
+ * Read the next element as an unsigned int.
+ */
 bool ebml_read_uint(stream_t *s, uint64_t *out)
 {
-    uint64_t len = ebml_read_length(s);
+    uint64_t len, value = 0;
+
+    len = ebml_read_length(s);
     if (len == EBML_UINT_INVALID || len > 8)
         return false;
-    uint8_t buf[8] = {0};
-    if (len > 0 && stream_read(s, buf, (int)len) != (int)len)
-        return false;
-    return mpv_parse_ebml_uint(buf, (size_t)len, out);
+
+    while (len--)
+        value = (value << 8) | stream_read_char(s);
+
+    *out = value;
+    return true;
 }
 
+/*
+ * Read the next element as a signed int.
+ */
 bool ebml_read_int(stream_t *s, int64_t *out)
 {
-    uint64_t len = ebml_read_length(s);
+    uint64_t value = 0;
+    uint64_t len;
+    int l;
+
+    len = ebml_read_length(s);
     if (len == EBML_UINT_INVALID || len > 8)
         return false;
-    uint8_t buf[8] = {0};
-    if (len > 0 && stream_read(s, buf, (int)len) != (int)len)
-        return false;
-    return mpv_parse_ebml_sint(buf, (size_t)len, out);
+    if (!len) {
+        *out = 0;
+        return true;
+    }
+
+    len--;
+    l = stream_read_char(s);
+    if (l & 0x80)
+        value = -1;
+    value = (value << 8) | l;
+    while (len--)
+        value = (value << 8) | stream_read_char(s);
+
+    *out = (int64_t)value; // assume complement of 2
+    return true;
 }
 
 /*
@@ -148,27 +193,23 @@ invalid:
 int ebml_resync_cluster(struct mp_log *log, stream_t *s)
 {
     int64_t pos = stream_tell(s);
-    uint8_t buf[4096];
-    int avail = stream_read_peek(s, buf, 1);
-    if (avail > 0) {
+    uint32_t last_4_bytes = 0;
+    stream_read_peek(s, &(char){0}, 1);
+    if (!s->eof) {
         mp_err(log, "Corrupt file detected. "
                "Trying to resync starting from position %"PRId64"...\n", pos);
     }
-    while (1) {
-        int n = stream_read_peek(s, buf, sizeof(buf));
-        if (n < 4)
-            return -1;
-        ptrdiff_t found = mpv_parse_ebml_find_cluster(buf, (size_t)n);
-        if (found >= 0) {
-            int64_t cluster_pos = stream_tell(s) + (int64_t)found;
-            mp_err(log, "Cluster found at %"PRId64".\n", cluster_pos);
-            stream_seek(s, cluster_pos);
+    while (!s->eof) {
+        // Assumes MATROSKA_ID_CLUSTER is 4 bytes, with no 0 bytes.
+        if (last_4_bytes == MATROSKA_ID_CLUSTER) {
+            mp_err(log, "Cluster found at %"PRId64".\n", pos - 4);
+            stream_seek(s, pos - 4);
             return 0;
         }
-        int step = n - 3;
-        if (!stream_seek_skip(s, stream_tell(s) + step))
-            return -1;
+        last_4_bytes = (last_4_bytes << 8) | stream_read_char(s);
+        pos++;
     }
+    return -1;
 }
 
 
@@ -195,42 +236,77 @@ struct generic;
 
 static uint32_t ebml_parse_id(uint8_t *data, size_t data_len, int *length)
 {
-    uint32_t id = EBML_ID_INVALID;
-    int32_t len = -1;
-    if (!mpv_parse_ebml_id(data, data_len, &id, &len)) {
-        *length = -1;
+    *length = -1;
+    uint8_t *end = data + data_len;
+    if (data == end)
         return EBML_ID_INVALID;
+    int len = 1;
+    uint32_t id = *data++;
+    for (int len_mask = 0x80; !(id & len_mask); len_mask >>= 1) {
+        len++;
+        if (len > 4)
+            return EBML_ID_INVALID;
     }
     *length = len;
+    while (--len && data < end)
+        id = (id << 8) | *data++;
     return id;
 }
 
 static uint64_t ebml_parse_length(uint8_t *data, size_t data_len, int *length)
 {
-    uint64_t val = (uint64_t)-1;
-    int32_t len = -1;
-    if (!mpv_parse_ebml_length(data, data_len, &val, &len)) {
-        *length = -1;
-        return (uint64_t)-1;
+    *length = -1;
+    uint8_t *end = data + data_len;
+    if (data == end)
+        return -1;
+    uint64_t r = *data++;
+    int len = 1;
+    int len_mask;
+    for (len_mask = 0x80; !(r & len_mask); len_mask >>= 1) {
+        len++;
+        if (len > 8)
+            return -1;
     }
+    r &= len_mask - 1;
+
+    int num_allones = 0;
+    if (r == len_mask - 1)
+        num_allones++;
+    for (int i = 1; i < len; i++) {
+        if (data == end)
+            return -1;
+        if (*data == 255)
+            num_allones++;
+        r = (r << 8) | *data++;
+    }
+    // According to Matroska specs this means "unknown length"
+    // Could be supported if there are any actual files using it
+    if (num_allones == len)
+        return -1;
     *length = len;
-    return val;
+    return r;
 }
 
 static uint64_t ebml_parse_uint(uint8_t *data, int length)
 {
     mp_assert(length >= 0 && length <= 8);
     uint64_t r = 0;
-    mpv_parse_ebml_uint(data, (size_t)length, &r);
+    while (length--)
+        r = (r << 8) + *data++;
     return r;
 }
 
 static int64_t ebml_parse_sint(uint8_t *data, int length)
 {
     mp_assert(length >= 0 && length <= 8);
-    int64_t r = 0;
-    mpv_parse_ebml_sint(data, (size_t)length, &r);
-    return r;
+    if (!length)
+        return 0;
+    uint64_t r = 0;
+    if (*data & 0x80)
+        r = -1;
+    while (length--)
+        r = (r << 8) | *data++;
+    return (int64_t)r; // assume complement of 2
 }
 
 static double ebml_parse_float(uint8_t *data, int length)

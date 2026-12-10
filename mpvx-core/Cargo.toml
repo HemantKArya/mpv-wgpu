@@ -1,19 +1,24 @@
 [package]
 name = "mpvx-core"
-version = "0.1.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Static Rust extensions for mpvx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [lib]
-crate-type = ["staticlib"]
-
-[features]
-http3 = ["mpv-net/http3"]
+name = "mpvx_core"
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-mpv-audio = { path = "../mpv-audio" }
-mpv-cache = { path = "../mpv-cache" }
-mpv-ipc = { path = "../mpv-ipc" }
+tokio.workspace = true
+parking_lot.workspace = true
 mpv-net = { path = "../mpv-net" }
+mpv-cache = { path = "../mpv-cache" }
+mpv-audio = { path = "../mpv-audio" }
 mpv-parse = { path = "../mpv-parse" }
+mpv-ipc = { path = "../mpv-ipc" }
+
+[dev-dependencies]
+crc32fast.workspace = true
+url.workspace = true
+aes.workspace = true
+cbc.workspace = true

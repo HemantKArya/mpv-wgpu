@@ -1,0 +1,84 @@
+name: Build macOS (mpv + libmpv + mpvx)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  RUSTFLAGS: "--cfg reqwest_unstable"
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+            rust_target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-13
+            rust_target: x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Homebrew dependencies
+        run: brew install ffmpeg libplacebo libass luajit meson ninja pkg-config
+
+      - name: Build libmpvx_core.a
+        run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+
+      - name: Clone upstream mpv, remove legacy C modules, and apply mpvx overlay
+        run: |
+          git clone --depth 1 https://github.com/mpv-player/mpv.git mpv-upstream
+          cd mpv-upstream
+          git rm -f audio/filter/af_scaletempo2_internals.c audio/filter/af_scaletempo2_internals.h \
+                    input/ipc-unix.c sub/filter_regex.c stream/cookies.c
+          cp ../include/mpvx.h include/mpvx.h
+          cp ../mpv/audio/filter/af_scaletempo2_internals.h audio/filter/af_scaletempo2_internals.h
+          cp ../mpv/audio/filter/af_scaletempo2_rust.c audio/filter/af_scaletempo2_rust.c
+          cp ../mpv/stream/stream_mpvx.c stream/stream_mpvx.c
+          cp ../mpv/stream/cookies_rust.c stream/cookies_rust.c
+          cp ../mpv/input/ipc_mpvx.c input/ipc_mpvx.c
+          cp ../mpv/sub/filter_regex_rust.c sub/filter_regex_rust.c
+          cp ../mpv/player/seek_preview_native.h player/seek_preview_native.h
+          cp ../mpv/player/seek_preview_native.c player/seek_preview_native.c
+          git apply ../mpv/mpvx_legacy_replacement.patch
+
+      - name: Configure and compile mpv + libmpv
+        run: |
+          meson setup mpv-upstream/build mpv-upstream \
+            --buildtype=release \
+            -Dlibmpv=true \
+            -Dcplayer=true \
+            -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
+          ninja -C mpv-upstream/build
+
+      - name: Package & verify mpvx-macos-${{ matrix.arch }}.tar.gz
+        run: |
+          STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
+          cp mpv-upstream/build/mpv "$STAGE/bin/mpv"
+          cp -P mpv-upstream/build/libmpv*.dylib "$STAGE/lib/"
+          cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"
+          cp mpv-upstream/include/mpv/*.h "$STAGE/include/mpv/"
+          cp include/mpvx.h "$STAGE/include/"
+          tar -czf "mpvx-macos-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
+          ./scripts/verify-archive.sh "mpvx-macos-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-macos-${{ matrix.arch }}
+          path: mpvx-macos-${{ matrix.arch }}.tar.gz

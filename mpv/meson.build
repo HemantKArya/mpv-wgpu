@@ -1,4 +1,4 @@
-project('mpvx',
+project('mpv',
         'c',
         license: ['GPL2+', 'LGPL2.1+'],
         license_files: ['LICENSE.GPL', 'LICENSE.LGPL', 'Copyright'],
@@ -32,8 +32,6 @@ libplacebo = dependency('libplacebo', version: '>=7.387.0',
 
 libass = dependency('libass', version: '>= 0.12.2')
 
-subdir('rust')
-
 # the dependency order of libass -> ffmpeg is necessary due to
 # static linking symbol resolution between fontconfig and MinGW
 dependencies = [libass,
@@ -43,8 +41,7 @@ dependencies = [libass,
                 libavutil,
                 libplacebo,
                 libswresample,
-                libswscale,
-                rust_dep]
+                libswscale]
 
 # Keeps track of all enabled/disabled features
 features = {
@@ -72,12 +69,14 @@ sources = files(
     'audio/filter/af_lavfi_tempo.c',
     'audio/filter/af_scaletempo.c',
     'audio/filter/af_scaletempo2.c',
+    'audio/filter/af_scaletempo2_rust.c',
     'audio/fmt-conversion.c',
     'audio/format.c',
     'audio/out/ao.c',
     'audio/out/ao_lavc.c',
     'audio/out/ao_null.c',
     'audio/out/ao_pcm.c',
+    'audio/out/buffer.c',
 
     ## Core
     'common/av_common.c',
@@ -96,7 +95,6 @@ sources = files(
     'demux/codec_tags.c',
     'demux/cue.c',
     'demux/cache.c',
-    'demux/avio_crypto.c',
     'demux/demux.c',
     'demux/demux_cue.c',
     'demux/demux_disc.c',
@@ -181,7 +179,6 @@ sources = files(
     'player/osd.c',
     'player/playloop.c',
     'player/screenshot.c',
-    'player/seek_preview.c',
     'player/scripting.c',
     'player/sub.c',
     'player/video.c',
@@ -191,10 +188,11 @@ sources = files(
     'player/clipboard/clipboard-vo.c',
 
     ## Streams
-    'stream/cookies.c',
+    'stream/stream_mpvx.c',
+    'stream/cookies_rust.c',
+    'player/seek_preview_native.c',
     'stream/network.c',
     'stream/stream.c',
-    'stream/stream_fasthttp.c',
     'stream/stream_aes_ctr.c',
     'stream/stream_avdevice.c',
     'stream/stream_cb.c',
@@ -215,7 +213,6 @@ sources = files(
     'sub/dec_sub.c',
     'sub/draw_bmp.c',
     'sub/filter_sdh.c',
-    'sub/filter_rust_regex.c',
     'sub/img_convert.c',
     'sub/lavc_conv.c',
     'sub/osd.c',
@@ -287,15 +284,6 @@ sources = files(
     'ta/ta_talloc.c',
     'ta/ta_utils.c',
 )
-
-features += {'rust-audio': get_option('rust-audio'),
-             'rust-http3': get_option('rust-http3')}
-if features['rust-audio']
-    sources += files('audio/filter/af_scaletempo2_rust.c', 'audio/out/buffer_rust.c')
-else
-    sources += files('audio/filter/af_scaletempo2_internals.c', 'audio/out/buffer.c')
-endif
-
 
 
 # compiler stuff
@@ -444,7 +432,6 @@ add_project_link_arguments(link_flags, language: ['c', 'cpp', 'objc'])
 if darwin
     path_source = files('osdep/path-darwin.c')
     timer_source = files('osdep/timer-darwin.c')
-    sources += files('osdep/utils-mac.c')
 endif
 
 cocoa = dependency('appleframeworks', modules: ['Cocoa', 'IOKit', 'QuartzCore'],
@@ -454,6 +441,7 @@ if features['cocoa']
     dependencies += cocoa
     path_source += files('osdep/path-mac.m')
     sources += files('osdep/language-mac.c',
+                     'osdep/utils-mac.c',
                      'osdep/mac/app_bridge.m',
                      'player/clipboard/clipboard-mac.m')
     main_fn_source = files('osdep/main-fn-mac.c')
@@ -465,10 +453,10 @@ if posix
     else
         sources += files('osdep/subprocess-dummy.c')
     endif
-    sources += files('input/ipc-unix.c',
+    sources += files('input/ipc_mpvx.c',
                      'osdep/poll_wrapper.c',
                      'osdep/terminal-unix.c',
-                     'sub/filter_regex.c')
+                     'sub/filter_regex_rust.c')
 endif
 
 if posix and not features['cocoa']
@@ -656,7 +644,8 @@ libcurl = dependency('libcurl', version: '>= 7.88.0', required: get_option('libc
 features += {'libcurl': libcurl.found()}
 if features['libcurl']
     dependencies += [libcurl]
-    sources += files('stream/stream_curl.c')
+    sources += files('demux/avio_crypto.c',
+                     'stream/stream_curl.c')
 endif
 
 cdda_opt = get_option('cdda').require(
@@ -883,16 +872,14 @@ if features['avfoundation']
     sources += files('audio/out/ao_avfoundation.m')
 endif
 
-# Only the macOS SDK exposes the Core Audio hardware abstraction layer.
-coreaudio_hal = darwin and cc.has_header_symbol('CoreAudio/CoreAudio.h', 'AudioDeviceID')
-features += {'coreaudio-hal': coreaudio_hal}
-coreaudio_opt = get_option('coreaudio').require(coreaudio_hal)
 coreaudio = dependency('appleframeworks', modules: ['CoreFoundation', 'CoreAudio',
-                       'AudioUnit', 'AudioToolbox'], required: coreaudio_opt)
+                       'AudioUnit', 'AudioToolbox'], required: get_option('coreaudio'))
 features += {'coreaudio': coreaudio.found()}
 if features['coreaudio']
     dependencies += coreaudio
-    sources += files('audio/out/ao_coreaudio.c', 'audio/out/ao_coreaudio_exclusive.c')
+    sources += files('audio/out/ao_coreaudio.c',
+                     'audio/out/ao_coreaudio_exclusive.c',
+                     'audio/out/ao_coreaudio_properties.c')
 endif
 
 if features['audiounit'] or features['coreaudio'] or features['avfoundation']
@@ -900,8 +887,7 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
                      'audio/out/ao_coreaudio_utils.c')
 endif
 
-if coreaudio_hal and (features['coreaudio'] or features['avfoundation'])
-    dependencies += dependency('appleframeworks', modules: ['CoreAudio'])
+if features['avfoundation']
     sources += files('audio/out/ao_coreaudio_properties.c')
 endif
 
@@ -1498,7 +1484,6 @@ ios_gl = cc.has_header_symbol('OpenGLES/ES3/glext.h', 'GL_RGB32F', required:
     get_option('ios-gl').require(darwin))
 features += {'ios-gl': ios_gl}
 if features['ios-gl']
-    dependencies += dependency('appleframeworks', modules: ['CoreVideo', 'OpenGLES'])
     sources += files('video/out/hwdec/hwdec_ios_gl.m')
 endif
 
@@ -1572,8 +1557,8 @@ if features['vdpau'] and features['vdpau-gl-x11']
 endif
 
 videotoolbox_gl = get_option('videotoolbox-gl').require(
-    features['gl-cocoa'],
-    error_message: 'macOS OpenGL (gl-cocoa) was not found!',
+    features['gl-cocoa'] or features['ios-gl'],
+    error_message: 'gl-cocoa nor ios-gl could be found!',
 )
 features += {'videotoolbox-gl': videotoolbox_gl.allowed()}
 corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
@@ -1860,21 +1845,19 @@ major = client_h_define.split('|')[0].split('<<')[0].strip('() ')
 minor = client_h_define.split('|')[1].strip('() ')
 client_api_version = major + '.' + minor + '.0'
 
-net_exports = {}
-if win32 and get_option('default_library') != 'static'
-    net_exports = {'vs_module_defs': files('rust/net-exports.def')[0]}
-endif
-
-libmpv_link_args = cc.get_supported_link_arguments(['-Wl,-Bsymbolic'])
-if features['android']
-    # Attach these flags to the target so they apply to both C and C++ linkers.
-    libmpv_link_args += ['-Wl,-z,max-page-size=16384', '-Wl,-u,av_jni_set_java_vm']
-endif
+# mpvx Rust static library (mpv-net, mpv-cache, mpv-audio, mpv-parse, mpv-ipc)
+mpvx_libdir = get_option('mpvx_libdir')
+mpvx_core_lib = cc.find_library('mpvx_core', dirs: [mpvx_libdir], static: true, required: true)
+dependencies += declare_dependency(
+    dependencies: [mpvx_core_lib],
+    include_directories: include_directories('include'),
+    compile_args: ['-DMPVX_UPSTREAM_BUILD=1'],
+    link_args: ['-lpthread', '-ldl', '-lm'],
+)
 
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',
-                 kwargs: net_exports,
                  include_directories: incdir_public,
-                 link_args: libmpv_link_args,
+                 link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),
                  version: client_api_version, install: get_option('libmpv'),
                  build_by_default: get_option('libmpv'))
 
@@ -1888,7 +1871,6 @@ if get_option('libmpv')
                'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
                'include/mpv/stream_cb.h']
     install_headers(headers, subdir: 'mpv')
-    install_headers(source_root / '..' / 'mpv-net' / 'include' / 'mpv_net.h', subdir: 'mpv')
 
     # Allow projects to build with libmpv by cloning into ./subprojects/mpv
     libmpv_dep = declare_dependency(include_directories: incdir_public, link_with: libmpv)

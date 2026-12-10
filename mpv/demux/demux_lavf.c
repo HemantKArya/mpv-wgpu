@@ -50,8 +50,7 @@
 #include "misc/thread_tools.h"
 
 #include "stream/stream.h"
-#include "stream/stream_fasthttp.h"
-#include "osdep/timer.h"
+#include "stream/stream_curl.h"
 
 #include "demux.h"
 #include "dovi_split.h"
@@ -227,7 +226,7 @@ static const struct format_hack format_hacks[] = {
 struct nested_stream {
     AVIOContext *id;
     int64_t last_bytes;
-    void *net_data;
+    void *curl_data;
 };
 
 struct stream_info {
@@ -250,7 +249,6 @@ typedef struct lavf_priv {
     bool own_stream;
     bool is_dvd_bd;
     bool is_dvd;
-    bool stream_time_seek;
     char *filename;
     struct format_hack format_hack;
     const AVInputFormat *avif;
@@ -351,16 +349,9 @@ static int mp_read(void *opaque, uint8_t *buf, int size)
 
     int ret = stream_read_partial(stream, buf, size);
 
-    MP_TRACE(demuxer, "%d=mp_read(%p, %p, %d), pos: %"PRId64", eof:%d, err:%d\n",
-             ret, stream, buf, size, stream_tell(stream), stream->eof,
-             stream->read_error);
-    if (ret > 0)
-        return ret;
-    if (demux_read_interrupted(demuxer))
-        return AVERROR_EXIT;
-    if (stream->read_error)
-        return AVERROR(EIO);
-    return AVERROR_EOF;
+    MP_TRACE(demuxer, "%d=mp_read(%p, %p, %d), pos: %"PRId64", eof:%d\n",
+             ret, stream, buf, size, stream_tell(stream), stream->eof);
+    return ret ? ret : AVERROR_EOF;
 }
 
 static int64_t mp_seek(void *opaque, int64_t pos, int whence)
@@ -394,8 +385,7 @@ static int64_t mp_seek(void *opaque, int64_t pos, int whence)
     int64_t current_pos = stream_tell(stream);
     if (!priv->is_dvd_bd) {
         if (stream_seek(stream, pos) == 0) {
-            if (stream_seek(stream, current_pos) == 0)
-                stream_drop_buffers(stream);
+            stream_seek(stream, current_pos);
             return -1;
         }
     } else {
@@ -1023,13 +1013,15 @@ static int nested_io_open(struct AVFormatContext *s, AVIOContext **pb,
         }
     }
 
-    // Route nested HTTP/HLS/DASH requests through mpv-net so they share
-    // connection pools, rustls TLS, timeouts and stall recovery. Only
-    // ENOSYS falls back to Lavf's default IO.
-    void *net_data = NULL;
-    int r = mp_fasthttp_avio_open(demuxer, pb, &net_data, url, flags, options,
-                                  s->protocol_whitelist, s->protocol_blacklist);
-    mp_assert(r != 0 || net_data != NULL);
+    // Try the libcurl-based backend first, so nested connections use the same
+    // stack. Only ENOSYS (the URL not supported) falls back to Lavf IO.
+    void *curl_data = NULL;
+    int r = AVERROR(ENOSYS);
+#if HAVE_LIBCURL
+    r = mp_curl_avio_open(demuxer, pb, &curl_data, url, flags, options,
+                          s->protocol_whitelist, s->protocol_blacklist);
+    mp_assert(r != 0 || curl_data != NULL);
+#endif
     if (r == AVERROR(ENOSYS))
         r = priv->default_io_open(s, pb, url, flags, options);
 
@@ -1038,7 +1030,7 @@ static int nested_io_open(struct AVFormatContext *s, AVIOContext **pb,
             mp_avdict_print_unset(demuxer->log, MSGL_TRACE, *options);
         struct nested_stream nest = {
             .id = *pb,
-            .net_data = net_data,
+            .curl_data = curl_data,
         };
         MP_TARRAY_APPEND(priv, priv->nested, priv->num_nested, nest);
     }
@@ -1051,19 +1043,21 @@ static int nested_io_close2(struct AVFormatContext *s, AVIOContext *pb)
     mp_require(demuxer);
     lavf_priv_t *priv = demuxer->priv;
 
-    void *net_data = NULL;
+    MP_UNUSED void *curl_data = NULL;
     for (int n = 0; n < priv->num_nested; n++) {
         if (priv->nested[n].id == pb) {
-            net_data = priv->nested[n].net_data;
+            curl_data = priv->nested[n].curl_data;
             MP_TARRAY_REMOVE_AT(priv->nested, priv->num_nested, n);
             break;
         }
     }
 
-    if (net_data) {
-        mp_fasthttp_avio_close(pb, net_data);
+#if HAVE_LIBCURL
+    if (curl_data) {
+        mp_curl_avio_close(pb, curl_data);
         return 0;
     }
+#endif
 
     return priv->default_io_close2(s, pb);
 }
@@ -1487,27 +1481,16 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
     if (demuxer->opts->index_mode != 1)
         avfc->flags |= AVFMT_FLAG_IGNIDX;
 
-    bool is_net = (priv->stream && priv->stream->is_network) ||
-                  priv->format_hack.nested_network || priv->format_hack.is_network;
-    bool is_stream_fmt = matches_avinputformat_name(priv, "hls") ||
-                         matches_avinputformat_name(priv, "dash") ||
-                         matches_avinputformat_name(priv, "mpegts");
-
-    int64_t probesize = lavfdopts->probesize;
-    if (!probesize && is_net && is_stream_fmt)
-        probesize = 1 * 1024 * 1024;
-    if (probesize) {
-        if (av_opt_set_int(avfc, "probesize", probesize, 0) < 0)
+    if (lavfdopts->probesize) {
+        if (av_opt_set_int(avfc, "probesize", lavfdopts->probesize, 0) < 0)
             MP_ERR(demuxer, "couldn't set option probesize to %"PRId64"\n",
-                   probesize);
+                   lavfdopts->probesize);
     }
 
     if (priv->format_hack.analyzeduration)
         analyze_duration = priv->format_hack.analyzeduration;
     if (lavfdopts->analyzeduration)
         analyze_duration = lavfdopts->analyzeduration;
-    if (!analyze_duration && is_net && is_stream_fmt)
-        analyze_duration = 1.5f;
     if (analyze_duration > 0) {
         if (av_opt_set_int(avfc, "analyzeduration",
                            analyze_duration * AV_TIME_BASE, 0) < 0)
@@ -1589,16 +1572,21 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
         avfc->io_open = block_io_open;
     }
 
-    // When nested HTTP requests are routed through mp_fasthttp_avio_open(),
+#if HAVE_LIBCURL
+    // When nested HTTP requests are routed through our libcurl backend,
     // Lavf's HLS demuxer must not try to reuse the URLContext of the previous
     // request via ff_http_do_new_request2(). Our AVIOContext is not backed by a
     // URLContext, so ffio_geturlcontext() returns NULL and av_assert0() trips.
-    // Note that mpv-net already reuses and multiplexes connections natively.
+    // Note that our implementation will reuse and multiplex connections.
+    // This will be fixed upstream, but keep compatibility with older versions.
     if (demuxer->access_references) {
         av_dict_set(&dopts, "http_persistent", "0", 0);
-        // Enable http_multiple prefetching in HLS demuxer.
+        // Actually enable http_multiple, this is basic prefetching logic in
+        // HLS demuxer. We just need to avoid autodetection (-1) which would
+        // be incorrect as our backed is handling everything.
         av_dict_set(&dopts, "http_multiple", "1", 0);
     }
+#endif
 
     mp_set_avdict(&dopts, lavfdopts->avopts);
 
@@ -1718,19 +1706,6 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
         duration = (double)priv->avfc->duration / AV_TIME_BASE;
     demuxer->duration = duration;
 
-    if (priv->stream && !priv->stream->seekable &&
-        strcmp(priv->stream->info->name, "fasthttp") == 0)
-    {
-        double stream_dur = -1;
-        if (stream_control(priv->stream, STREAM_CTRL_GET_TIME_LENGTH, &stream_dur) == STREAM_OK &&
-            stream_dur > 0)
-        {
-            demuxer->duration = stream_dur;
-            demuxer->seekable = true;
-            priv->stream_time_seek = true;
-        }
-    }
-
     if (demuxer->duration < 0 && priv->format_hack.no_seek_on_no_duration)
         demuxer->seekable = false;
 
@@ -1800,17 +1775,11 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
             return false;
         }
         MP_WARN(demux, "error reading packet: %s.\n", av_err2str(r));
-        if (priv->retry_counter >= 12) {
+        if (priv->retry_counter >= 10) {
             MP_ERR(demux, "...treating it as fatal error.\n");
             return false;
         }
         priv->retry_counter += 1;
-        // Cancel-aware exponential backoff avoids tight-looping 10 retries in <1ms
-        int64_t wait_ms = MPMIN(100LL * priv->retry_counter, 1000LL);
-        for (int64_t slept = 0; slept < wait_ms && !demux_read_interrupted(demux); slept += 25)
-            mp_sleep_ns(MP_TIME_MS_TO_NS(25));
-        if (demux_read_interrupted(demux))
-            return false;
         return true;
     }
     priv->retry_counter = 0;
@@ -1950,27 +1919,6 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
     int64_t seek_pts_av = 0;
     int seek_stream = -1;
 
-    if (priv->stream_time_seek && priv->stream) {
-        double target = seek_pts;
-        if (flags & SEEK_FACTOR) {
-            target = demuxer->duration > 0 ? seek_pts * demuxer->duration : 0.0;
-        } else if (demuxer->start_time != MP_NOPTS_VALUE) {
-            target -= demuxer->start_time;
-        }
-        if (target < 0)
-            target = 0;
-        if (stream_control(priv->stream, STREAM_CTRL_SEEK_TO_TIME, &target) == STREAM_OK) {
-            stream_drop_buffers(priv->stream);
-            avio_flush(priv->avfc->pb);
-            avformat_flush(priv->avfc);
-            priv->avfc->pb->eof_reached = 0;
-            priv->avfc->pb->error = 0;
-            priv->retry_counter = 0;
-            reset_dovi_split_state(demuxer);
-        }
-        return;
-    }
-
     if (priv->any_ts_fixed)  {
         // helpful message to piss of users
         MP_WARN(demuxer, "Some timestamps returned by the demuxer were linearized. "
@@ -2032,15 +1980,8 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
         }
     }
 
-    if (priv->avfc->pb) {
-        priv->avfc->pb->eof_reached = 0;
-        priv->avfc->pb->error = 0;
-    }
-    priv->retry_counter = 0;
     int r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
-    if (r < 0 && !demux_read_interrupted(demuxer) &&
-        (avsflags & AVSEEK_FLAG_BACKWARD))
-    {
+    if (r < 0 && (avsflags & AVSEEK_FLAG_BACKWARD)) {
         // When seeking before the beginning of the file, and seeking fails,
         // try again without the backwards flag to make it seek to the
         // beginning.
@@ -2048,24 +1989,6 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
         r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
     }
 
-    if (r < 0 && !demux_read_interrupted(demuxer) &&
-        !(avsflags & AVSEEK_FLAG_BYTE) && priv->stream &&
-        priv->stream->seekable && !(priv->avif_flags & AVFMT_NO_BYTE_SEEK))
-    {
-        int64_t end = stream_get_size(priv->stream);
-        if (end > 0 && priv->avfc->duration > 0 &&
-            priv->avfc->duration != AV_NOPTS_VALUE)
-        {
-            double frac = MPCLAMP((double)seek_pts_av / (double)priv->avfc->duration,
-                                  0.0, 1.0);
-            int64_t byte_pos = (int64_t)(frac * end);
-            MP_VERBOSE(demuxer, "Timestamp seek failed; retrying byte seek to %"PRId64"\n",
-                       byte_pos);
-            r = av_seek_frame(priv->avfc, -1, byte_pos, AVSEEK_FLAG_BYTE);
-        }
-    }
-
-    demuxer->seek_failed = (r < 0);
     if (r < 0) {
         char buf[180];
         av_strerror(r, buf, sizeof(buf));

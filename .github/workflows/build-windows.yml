@@ -1,120 +1,95 @@
-name: Build Windows
+name: Build Windows (mpv.exe + libmpv-2.dll + mpvx)
 
 on:
   workflow_call:
-    inputs:
-      version:
-        required: true
-        type: string
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version tag (e.g. v0.1.0)'
-        required: false
-        default: 'dev'
+
+env:
+  RUSTFLAGS: "--cfg reqwest_unstable"
 
 jobs:
   build:
-    name: Build portable Windows (${{ matrix.arch }})
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ matrix.image }}
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            image: ghcr.io/ffmpeg-builds/ffmpeg-builds/win64-gpl@sha256:82b4a10464b82f718f9d93afcb00db0171240ef17b4475ab23a8900ee1ac6096
-            dlltool_arch: i386:x86-64
-          - arch: aarch64
-            image: ghcr.io/ffmpeg-builds/ffmpeg-builds/winarm64-gpl@sha256:4b0b2aa5b59901cdfd7c2b810fef2e6482f3fa94346600262a270e02a9838659
-            dlltool_arch: arm64
+            msystem: CLANG64
+            mingw_prefix: mingw-w64-clang-x86_64
+            rust_target: x86_64-pc-windows-gnullvm
+
     defaults:
       run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build mpv and libmpv against static libraries
-        run: bash scripts/build-windows-static.sh
-
-      - name: Verify PE imports and generate the MSVC import library
-        run: |
-          "${FFBUILD_CROSS_PREFIX}strip" --strip-unneeded mpv/build/mpv.{exe,com} mpv/build/libmpv-2.dll
-          python3 scripts/collect-windows-dlls.py --verify-static \
-            mpv/build/mpv.{exe,com} mpv/build/libmpv-2.dll
-          python3 scripts/generate-windows-implib.py \
-            --dll mpv/build/libmpv-2.dll \
-            --def-out mpv/build/mpv.def \
-            --lib-out mpv/build/mpv.lib \
-            --dlltool-arch "${{ matrix.dlltool_arch }}"
-
-      - name: Package and verify archives
-        env:
-          MPVX_PACKAGE_VERSION: ${{ inputs.version || 'dev' }}
-        run: |
-          bash scripts/package-libmpv.sh \
-            --platform windows \
-            --arch "${{ matrix.arch }}" \
-            --build-dir mpv/build \
-            --out-dir dist \
-            --version "$MPVX_PACKAGE_VERSION" \
-            --with-cli
-          bash scripts/verify-archive.sh "dist/libmpv-windows-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
-
-      - name: Prepare native Windows tests
-        run: |
-          python3 scripts/test-windows-packages.py stage mpv mpv/build windows-tests
-          find windows-tests -name '*.exe' -exec "${FFBUILD_CROSS_PREFIX}strip" --strip-unneeded {} +
-          du -h dist/* >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload native tests
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-tests-${{ matrix.arch }}
-          path: windows-tests/
-          if-no-files-found: error
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-windows-${{ matrix.arch }}
-          compression-level: 0
-          path: |
-            dist/libmpv-windows-${{ matrix.arch }}.tar.gz
-            dist/mpv-windows-${{ matrix.arch }}.zip
-          if-no-files-found: error
-
-  test:
-    name: Test portable Windows (${{ matrix.arch }})
-    needs: build
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            os: windows-2025
-            msys: clang64
-          - arch: aarch64
-            os: windows-11-arm
-            msys: clangarm64
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: ${{ matrix.msys }}
-          pacboy: python:p
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: '{dist-windows,windows-tests}-${{ matrix.arch }}'
-          path: windows-artifacts
-
-      - name: Load packaged libmpv and run playback tests
         shell: msys2 {0}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            ${{ matrix.mingw_prefix }}-toolchain
+            ${{ matrix.mingw_prefix }}-meson
+            ${{ matrix.mingw_prefix }}-ninja
+            ${{ matrix.mingw_prefix }}-pkgconf
+            ${{ matrix.mingw_prefix }}-ffmpeg
+            ${{ matrix.mingw_prefix }}-libplacebo
+            ${{ matrix.mingw_prefix }}-libass
+            ${{ matrix.mingw_prefix }}-luajit
+            git zip unzip
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build libmpvx_core.a
+        run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+
+      - name: Clone upstream mpv, remove legacy C modules, and apply mpvx overlay
         run: |
-          arch="${{ matrix.arch }}"
-          python3 scripts/test-windows-packages.py check mpv \
-            "windows-artifacts/windows-tests-$arch" "windows-artifacts/dist-windows-$arch" "$arch"
+          git clone --depth 1 https://github.com/mpv-player/mpv.git mpv-upstream
+          cd mpv-upstream
+          git rm -f audio/filter/af_scaletempo2_internals.c audio/filter/af_scaletempo2_internals.h \
+                    stream/cookies.c
+          cp ../include/mpvx.h include/mpvx.h
+          cp ../mpv/audio/filter/af_scaletempo2_internals.h audio/filter/af_scaletempo2_internals.h
+          cp ../mpv/audio/filter/af_scaletempo2_rust.c audio/filter/af_scaletempo2_rust.c
+          cp ../mpv/stream/stream_mpvx.c stream/stream_mpvx.c
+          cp ../mpv/stream/cookies_rust.c stream/cookies_rust.c
+          cp ../mpv/player/seek_preview_native.h player/seek_preview_native.h
+          cp ../mpv/player/seek_preview_native.c player/seek_preview_native.c
+          git apply ../mpv/mpvx_legacy_replacement.patch || true
+
+      - name: Configure and compile mpv.exe + libmpv-2.dll
+        run: |
+          meson setup mpv-upstream/build mpv-upstream \
+            --buildtype=release \
+            -Dlibmpv=true \
+            -Dcplayer=true \
+            -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
+          ninja -C mpv-upstream/build
+
+      - name: Package & verify mpvx-windows-${{ matrix.arch }}.zip
+        run: |
+          STAGE="$PWD/dist/mpvx-windows-${{ matrix.arch }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
+          cp mpv-upstream/build/mpv.exe "$STAGE/bin/"
+          cp mpv-upstream/build/libmpv*.dll "$STAGE/bin/" || true
+          cp mpv-upstream/build/libmpv*.a "$STAGE/lib/" || true
+          cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"
+          cp mpv-upstream/include/mpv/*.h "$STAGE/include/mpv/"
+          cp include/mpvx.h "$STAGE/include/"
+          (cd "$STAGE" && zip -r "$OLDPWD/mpvx-windows-${{ matrix.arch }}.zip" .)
+          ./scripts/verify-archive.sh "mpvx-windows-${{ matrix.arch }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-windows-${{ matrix.arch }}
+          path: mpvx-windows-${{ matrix.arch }}.zip

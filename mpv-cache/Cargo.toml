@@ -1,12 +1,11 @@
 [package]
 name = "mpv-cache"
-version = "0.1.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Sharded demux packet pool and indexed buffered disk spool for mpv"
-
-[lib]
-name = "mpv_cache"
-crate-type = ["rlib"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+tokio.workspace = true
+parking_lot.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true

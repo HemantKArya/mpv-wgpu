@@ -1,14 +1,10 @@
 [package]
 name = "mpv-parse"
-version = "0.1.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Memory-safe untrusted input parsers (JSON, cookies, playlists, EDL, EBML, linear-time regex) for mpv"
-
-[lib]
-name = "mpv_parse"
-crate-type = ["rlib"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-regex = "1.13"
-serde_json = "1.0"
+serde_json.workspace = true
+regex.workspace = true
+thiserror.workspace = true
