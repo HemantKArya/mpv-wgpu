@@ -4,6 +4,7 @@ set -euo pipefail
 
 : "${FFBUILD_PREFIX:?Use a Windows FFmpeg-Builds container}"
 : "${FFBUILD_RUST_TARGET:?Missing Windows Rust target}"
+: "${FF_CONFIGURE:?Missing the FFmpeg-Builds feature profile}"
 
 root="$PWD"
 build="$root/mpv/build"
@@ -11,6 +12,10 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 jobs="${MPVX_BUILD_JOBS:-$(nproc)}"
 section_flags="-ffunction-sections -fdata-sections"
+# Run target executables on native Windows. Skip the image's Wine wrapper
+# during compiler sanity checks.
+cross_file="$work/portable-cross.meson"
+sed '/^exe_wrapper[[:space:]]*=/d' /cross.meson > "$cross_file"
 
 fetch() {
     local url="$1"
@@ -31,25 +36,21 @@ cmake_static() {
 }
 
 echo "::group::Build FFmpeg"
-ffmpeg=7.1.1
-fetch "https://ffmpeg.org/releases/ffmpeg-$ffmpeg.tar.xz"
-pushd "$work/ffmpeg-$ffmpeg"
-gpu_flags=(--disable-nvdec --disable-cuvid)
-if [[ "$FFBUILD_RUST_TARGET" == x86_64-* ]]; then
-    gpu_flags=(--enable-nvdec --enable-cuvid)
-fi
-# Use the same FFmpeg feature set as our native builds. In particular, leave
-# separately compiled Rust libraries (such as rav1e and librsvg) out of the link.
-# The image supplies the target flags as whitespace-separated arguments.
+# The image profile follows FFmpeg git and includes flags absent from older releases.
+ffmpeg=f5326266c916fea1288df0957d09de293f14adec
+fetch "https://github.com/FFmpeg/FFmpeg/archive/$ffmpeg.tar.gz"
+pushd "$work/FFmpeg-$ffmpeg"
 read -r -a target_flags <<< "$FFBUILD_TARGET_FLAGS"
-./configure --prefix="$FFBUILD_PREFIX" "${target_flags[@]}" \
+read -r -a feature_flags <<< "$FF_CONFIGURE"
+./configure --prefix="$FFBUILD_PREFIX" "${target_flags[@]}" "${feature_flags[@]}" \
     --pkg-config-flags=--static --cc="$CC" --cxx="$CXX" \
     --ar="$AR" --ranlib="$RANLIB" --nm="$NM" \
-    --extra-cflags="$CFLAGS $FF_CFLAGS $section_flags" --extra-ldflags="$LDFLAGS $FF_LDFLAGS" \
+    --extra-cflags="$CFLAGS $FF_CFLAGS $section_flags" \
+    --extra-cxxflags="$CXXFLAGS ${FF_CXXFLAGS:-} $section_flags" \
+    --extra-ldflags="$LDFLAGS $FF_LDFLAGS" --extra-ldexeflags="${FF_LDEXEFLAGS:-}" \
     --extra-libs="$FF_LIBS" \
     --enable-static --disable-shared --disable-debug --disable-doc --disable-programs \
-    --enable-gpl --enable-version3 --enable-schannel --enable-libdav1d \
-    --enable-d3d11va --enable-dxva2 "${gpu_flags[@]}"
+    --disable-librav1e --disable-librsvg --disable-openal || { cat ffbuild/config.log; exit 1; }
 make -j"$jobs"
 make install
 popd
@@ -65,6 +66,14 @@ jpeg=3.1.0
 fetch "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$jpeg/libjpeg-turbo-$jpeg.tar.gz"
 cmake_static "libjpeg-turbo-$jpeg" -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
     -DWITH_TURBOJPEG=OFF
+
+sixel=1.10.3
+fetch "https://github.com/libsixel/libsixel/archive/refs/tags/v$sixel.tar.gz"
+meson setup "$work/libsixel-build" "$work/libsixel-$sixel" --cross-file "$cross_file" \
+    --prefix "$FFBUILD_PREFIX" --libdir lib --default-library=static \
+    -D{img2sixel,sixel2png,gd,jpeg,png}=disabled
+meson compile -C "$work/libsixel-build" -j "$jobs"
+meson install -C "$work/libsixel-build"
 
 uchardet=0.0.8
 fetch "https://www.freedesktop.org/software/uchardet/releases/uchardet-$uchardet.tar.xz"
@@ -114,16 +123,14 @@ echo "::group::Build mpvx"
 # pthread into every target, including tests that only link libavutil.
 link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static -pthread -Wl,--gc-sections"
 mkdir -p "$build"
-# Run target executables on the native Windows test jobs. In particular, stop
-# the x64 image's Wine wrapper from running Meson's compiler sanity check.
-cross_file="$build/portable-cross.meson"
-sed '/^exe_wrapper[[:space:]]*=/d' /cross.meson > "$cross_file"
 meson setup "$build" "$root/mpv" --cross-file "$cross_file" --wrap-mode=nofallback \
     --buildtype=release --prefer-static --default-library=shared \
     -Dc_args="$CFLAGS $section_flags" -Dcpp_args="$CXXFLAGS $section_flags" \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \
     -Drust-target="$FFBUILD_RUST_TARGET" -Dtests=true -Dcplayer=true -Dlibmpv=true \
     -Dlua=lua52 -Dmanpage-build=disabled \
-    -D{d3d11,gl,iconv,javascript,jpeg,lcms2,libarchive,libcurl,shaderc,spirv-cross,uchardet,vulkan}=enabled
+    -D{amf,d3d11,dvda,dvdnav,gl,iconv,javascript,jpeg,lcms2,libarchive,libbluray,libcurl,rubberband}=enabled \
+    -D{sdl2-audio,sdl2-gamepad,sdl2-video,shaderc,sixel,spirv-cross,uchardet,vapoursynth,vulkan,zimg}=enabled
 meson compile -C "$build" -j "$jobs"
+cp -p "$FFBUILD_PREFIX"/share/java/libbluray-*.jar "$build/"
 echo "::endgroup::"

@@ -191,6 +191,9 @@ case "$PLATFORM" in
       exit 1
     fi
     cp -p "${dlls[@]}" "$STAGING/bin/"
+    for jar in "$BUILD_DIR"/libbluray-*.jar; do
+      [ -f "$jar" ] && cp -p "$jar" "$STAGING/bin/"
+    done
     [ ${#implibs[@]} -gt 0 ] && cp -p "${implibs[@]}" "$STAGING/lib/"
     [ -f "$BUILD_DIR/mpv.def" ] && cp -p "$BUILD_DIR/mpv.def" "$STAGING/lib/"
 
@@ -201,6 +204,9 @@ case "$PLATFORM" in
     if [ "$WITH_CLI" = true ] && [ -f "$BUILD_DIR/mpv.exe" ]; then
       cp -p "$BUILD_DIR/mpv.exe" "$CLI_STAGING/"
       [ -f "$BUILD_DIR/mpv.com" ] && cp -p "$BUILD_DIR/mpv.com" "$CLI_STAGING/"
+      for jar in "$STAGING/bin"/libbluray-*.jar; do
+        [ -f "$jar" ] && cp -p "$jar" "$CLI_STAGING/"
+      done
       if [ -n "$BUNDLE_LIBS_DIR" ] && [ -d "$BUNDLE_LIBS_DIR" ]; then
         cp -p "$BUNDLE_LIBS_DIR"/*.dll "$CLI_STAGING/" 2>/dev/null || true
       fi
