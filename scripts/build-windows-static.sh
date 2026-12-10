@@ -109,7 +109,9 @@ echo "::endgroup::"
 echo "::group::Build mpvx"
 # Keep libmpv itself a DLL and take all third-party libraries from the static
 # cross prefix. The image's libplacebo does not link a separate Rust libdovi.
-link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static"
+# FFmpeg also uses the toolchain's POSIX clock functions on Windows. Link
+# pthread into every target, including tests that only link libavutil.
+link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv -static -pthread"
 meson setup "$build" "$root/mpv" --cross-file /cross.meson --wrap-mode=nofallback \
     --buildtype=release --prefer-static --default-library=shared \
     -Dc_link_args="$link_args" -Dcpp_link_args="$link_args" \

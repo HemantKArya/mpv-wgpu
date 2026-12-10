@@ -272,7 +272,7 @@ if [ "$PLATFORM_TYPE" = "linux" ] || [ "$PLATFORM_TYPE" = "android" ]; then
         [[ "$symbol" =~ ^#.*$ ]] && continue
         [[ -z "$symbol" ]] && continue
         symbol=$(echo "$symbol" | tr -d '[:space:]')
-        if ! echo "$EXPORTED" | grep -qx "$symbol"; then
+        if ! grep -Fqx -- "$symbol" <<< "$EXPORTED"; then
           echo "  ✗ Missing symbol: $symbol"
           MISSING_SYMBOLS=$((MISSING_SYMBOLS + 1))
         fi
@@ -314,7 +314,7 @@ elif [ "$PLATFORM_TYPE" = "windows" ]; then
         [[ "$symbol" =~ ^#.*$ ]] && continue
         [[ -z "$symbol" ]] && continue
         symbol=$(echo "$symbol" | tr -d '[:space:]')
-        if ! echo "$WIN_EXPORTED" | grep -qx "$symbol"; then
+        if ! grep -Fqx -- "$symbol" <<< "$WIN_EXPORTED"; then
           echo "  ✗ Missing symbol: $symbol"
           MISSING_SYMBOLS=$((MISSING_SYMBOLS + 1))
         fi
@@ -339,7 +339,7 @@ elif [ "$PLATFORM_TYPE" = "macos" ] && [ "$(uname -s)" = "Darwin" ]; then
       [[ "$symbol" =~ ^#.*$ ]] && continue
       [[ -z "$symbol" ]] && continue
       symbol=$(echo "$symbol" | tr -d '[:space:]')
-      if ! echo "$MAC_EXPORTED" | grep -qx "$symbol"; then
+      if ! grep -Fqx -- "$symbol" <<< "$MAC_EXPORTED"; then
         echo "  ✗ Missing symbol: $symbol"
         MISSING_SYMBOLS=$((MISSING_SYMBOLS + 1))
       fi
