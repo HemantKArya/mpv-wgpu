@@ -24,7 +24,7 @@ char *cookies_lavf(void *talloc_ctx,
     FILE *fp = fopen(path ? path : file, "rb");
     talloc_free(path);
     if (!fp) {
-        MP_WARN(log, "Could not open cookies file '%s'\n", file);
+        mp_warn(log, "Could not open cookies file '%s'\n", file);
         return NULL;
     }
     fseek(fp, 0, SEEK_END);

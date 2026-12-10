@@ -49,13 +49,12 @@ struct mp_ipc_ctx *mp_init_ipc(struct mp_client_api *client_api, struct mpv_glob
     ctx->client_api = client_api;
     ctx->global = global;
 
-    char *path = NULL;
-    mp_read_option_raw(global, "input-ipc-server", &m_option_type_string, &path);
-    if (path && path[0]) {
+    struct MPOpts *opts = mp_get_config_group(NULL, global, &mp_opt_root);
+    if (opts && opts->ipc_path && opts->ipc_path[0]) {
         mpvx_init(0);
-        ctx->rust_srv = mpvx_ipc_start(path, 256, default_ipc_dispatch, NULL);
+        ctx->rust_srv = mpvx_ipc_start(opts->ipc_path, 256, default_ipc_dispatch, NULL);
     }
-    talloc_free(path);
+    talloc_free(opts);
     return ctx;
 }
 

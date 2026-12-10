@@ -38,11 +38,27 @@ jobs:
 
       - name: Build libmpvx_core.a for ${{ matrix.abi }}
         run: |
-          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          TARGET_ENV="$(echo '${{ matrix.rust_target }}' | tr '[:lower:]-' '[:upper:]_')"
-          export "CC_${TARGET_ENV}=${NDK_BIN}/${{ matrix.ndk_triple }}-clang"
-          export "CARGO_TARGET_${TARGET_ENV}_LINKER=${NDK_BIN}/${{ matrix.ndk_triple }}-clang"
-          export "AR_${TARGET_ENV}=${NDK_BIN}/llvm-ar"
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            NDK_HOME="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Using Android NDK: $NDK_HOME"
+          NDK_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="${NDK_BIN}:${PATH}"
+
+          TARGET_LOWER="$(echo '${{ matrix.rust_target }}' | tr '-' '_')"
+          TARGET_UPPER="$(echo '${{ matrix.rust_target }}' | tr '[:lower:]-' '[:upper:]_')"
+          CLANG="${NDK_BIN}/${{ matrix.ndk_triple }}-clang"
+          AR="${NDK_BIN}/llvm-ar"
+
+          # Set both lowercase (cc-rs / ring) and uppercase (Cargo / cc-rs) env vars
+          export "CC_${TARGET_LOWER}=${CLANG}"
+          export "AR_${TARGET_LOWER}=${AR}"
+          export "CC_${TARGET_UPPER}=${CLANG}"
+          export "AR_${TARGET_UPPER}=${AR}"
+          export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CLANG}"
+          export "CARGO_TARGET_${TARGET_UPPER}_AR=${AR}"
+
           cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
 
       - name: Package & verify mpvx-android-${{ matrix.abi }}.tar.gz

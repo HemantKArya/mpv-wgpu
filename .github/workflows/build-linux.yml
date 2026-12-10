@@ -33,16 +33,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config gcc g++ \
+            meson ninja-build pkg-config gcc g++ git \
             libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libplacebo-dev libass-dev \
             libluajit-5.1-dev libdrm-dev libgbm-dev libvulkan-dev \
             libwayland-dev wayland-protocols libx11-dev libxext-dev \
-            libxrandr-dev libxscrnsaver-dev libpulse-dev libasound2-dev \
-            libpipewire-0.3-dev zlib1g-dev
+            libxrandr-dev libxss-dev libpulse-dev libasound2-dev \
+            libpipewire-0.3-dev zlib1g-dev liblcms2-dev \
+            glslang-dev spirv-headers python3-jinja2 python3-glad
 
       - name: Build libmpvx_core.a (size-optimized)
         run: cargo build --profile release-small -p mpvx-core
+
+      - name: Ensure libplacebo >= 7.387.0 (subproject fallback if needed)
+        run: |
+          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
+            echo "System libplacebo < 7.387.0; cloning libplacebo subproject..."
+            mkdir -p mpv/subprojects
+            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+          fi
 
       - name: Configure and compile mpv + libmpv
         run: |

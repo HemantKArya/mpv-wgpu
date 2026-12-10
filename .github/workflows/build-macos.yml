@@ -34,10 +34,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install Homebrew dependencies
-        run: brew install ffmpeg libplacebo libass luajit meson ninja pkg-config
+        run: brew install ffmpeg libplacebo libass luajit meson ninja pkg-config molten-vk vulkan-headers shaderc little-cms2
 
       - name: Build libmpvx_core.a
         run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+
+      - name: Ensure libplacebo >= 7.387.0 (subproject fallback if needed)
+        run: |
+          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
+            echo "Homebrew libplacebo < 7.387.0; cloning libplacebo subproject..."
+            python3 -m pip install --user --break-system-packages jinja2 glad2 || true
+            mkdir -p mpv/subprojects
+            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+          fi
 
       - name: Configure and compile mpv + libmpv
         run: |
@@ -45,6 +54,7 @@ jobs:
             --buildtype=release \
             -Dlibmpv=true \
             -Dcplayer=true \
+            -Dswift-build=disabled \
             -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
           ninja -C mpv/build
 

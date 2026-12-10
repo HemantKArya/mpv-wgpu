@@ -18,20 +18,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSYS2 MinGW-w64 (UCRT64)
+      - name: Setup MSYS2 MinGW-w64 (MINGW64 matching x86_64-pc-windows-gnu)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: MINGW64
           update: true
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-meson
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-libplacebo
-            mingw-w64-ucrt-x86_64-libass
-            mingw-w64-ucrt-x86_64-luajit
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-ffmpeg
+            mingw-w64-x86_64-libplacebo
+            mingw-w64-x86_64-libass
+            mingw-w64-x86_64-luajit
+            mingw-w64-x86_64-shaderc
+            mingw-w64-x86_64-lcms2
+            mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-python-jinja
+            git
             zip
 
       - name: Install Rust GNU target (x86_64-pc-windows-gnu)
@@ -43,7 +48,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build libmpvx_core.a (Windows GNU)
-        run: cargo build --profile release-small --target x86_64-pc-windows-gnu -p mpvx-core
+        run: |
+          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+          which cargo rustc gcc
+          cargo build --profile release-small --target x86_64-pc-windows-gnu -p mpvx-core
+
+      - name: Ensure libplacebo >= 7.387.0 (subproject fallback if needed)
+        run: |
+          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
+            echo "System libplacebo < 7.387.0; cloning libplacebo subproject..."
+            mkdir -p mpv/subprojects
+            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+          fi
 
       - name: Configure and compile mpv.exe + libmpv-2.dll
         run: |
@@ -56,7 +72,8 @@ jobs:
 
       - name: Package mpvx-windows-x86_64.zip
         run: |
-          STAGE="$(pwd)/dist/mpvx-windows-x86_64"
+          WS="$(cygpath -u "$GITHUB_WORKSPACE")"
+          STAGE="$WS/dist/mpvx-windows-x86_64"
           mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
           cp mpv/build/mpv.exe "$STAGE/bin/"
           cp mpv/build/libmpv*.dll "$STAGE/bin/" || true
@@ -64,7 +81,7 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release-small/libmpvx_core.a "$STAGE/lib/"
           cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
           cp include/mpvx.h "$STAGE/include/"
-          (cd "$STAGE" && zip -r "$(pwd)/../../mpvx-windows-x86_64.zip" .)
+          (cd "$STAGE" && zip -r "$WS/mpvx-windows-x86_64.zip" .)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
