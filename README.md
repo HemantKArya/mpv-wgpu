@@ -106,7 +106,9 @@ cargo test --workspace -- --test-threads=1
 
 Install Meson, Ninja, a C compiler, Rust, and the development libraries for FFmpeg, libass and libplacebo 7.387.0 or newer. The [upstream mpv build guide](mpv/README.md#compilation) lists platform graphics dependencies. When libplacebo is unavailable as a system package, run `bash scripts/fetch-libplacebo.sh` to give Meson the pinned source.
 
-Windows release builds use pinned FFmpeg-Builds cross toolchains and static third-party libraries. The player ZIP contains `mpv.exe` and its console launcher `mpv.com`. The SDK supplies `bin/libmpv-2.dll`, headers, and import libraries. Vulkan uses the loader provided by the system's graphics driver when available.
+Windows release builds use pinned FFmpeg-Builds cross toolchains and static third-party libraries. The player ZIP contains `mpv.exe` and its console launcher `mpv.com`. The SDK supplies `bin/libmpv-2.dll`, headers, and import libraries. Both include the BD-J archives for Blu-ray menus. Vulkan uses the loader provided by the system's graphics driver when available.
+
+The macOS player archive contains `mpv.app` and a `bin/mpv` link to the same executable. The app includes MoltenVK for Vulkan playback. The separate SDK contains libmpv and its linked dylibs. Linux archives include the Wayland client libraries used by the build and use the system's FFmpeg, graphics drivers, and other runtime libraries.
 
 The CLI remains `mpv` and the SDK retains the standard libmpv library names and headers.
 ```bash
@@ -125,6 +127,10 @@ Prebuilt Android shared libraries (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` w
 - Extract `lib/libmpv.so` and `lib/libc++_shared.so` into your Android module's `src/main/jniLibs/<abi>/`.
 - Include C headers from `include/mpv/` (`client.h`, `render.h`, `render_gl.h`, `render_d3d11.h`, `stream_cb.h`, `mpv_net.h`).
 - Use the standard libmpv Android window ID or the OpenGL ES render API with the host EGL context.
+
+### 5. iOS SDK Integration
+
+Pick the archive for the device or simulator architecture. Link `lib/libmpv.a` and add `include/` to your header search paths. The archive contains the built-in C and Rust dependencies. Link `libc++`, `libz`, `libbz2`, `libiconv`, and the Foundation, CoreFoundation, CoreMedia, CoreVideo, VideoToolbox, AudioToolbox, AVFoundation, CoreText, OpenGLES, Metal, and Security frameworks.
 
 ---
 
