@@ -93,9 +93,6 @@ int main(void)
             set_option_string(ctx, "msg-level", "all=trace");
             set_option_string(ctx, "terminal", "yes");
 
-            // Exercise the library lifecycle independently of the display and GPU driver.
-            check_error(set_option_string(ctx, "vo", "null"));
-            check_error(set_option_string(ctx, "ao", "null"));
             check_error(initialize(ctx));
 
             for (int k = 0; k < REPEAT; ++k) {

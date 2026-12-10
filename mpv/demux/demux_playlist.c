@@ -20,7 +20,6 @@
 
 #include <libavutil/common.h>
 
-#include "mpv_parse.h"
 #include "common/common.h"
 #include "options/options.h"
 #include "options/m_config.h"
@@ -90,7 +89,7 @@ struct pl_parser {
     struct mpv_global *global;
     struct mp_log *log;
     struct stream *s;
-    MpvLineBuf *linebuf;
+    char buffer[2 * 1024 * 1024];
     int utf16;
     struct playlist *pl;
     bool error;
@@ -117,64 +116,81 @@ static uint16_t stream_read_word_endian(stream_t *s, bool big_endian)
     return y;
 }
 
-static bool read_line_into_buf(stream_t *s, MpvLineBuf *lb, int utf16)
+// Read characters until the next '\n' (including), or until the buffer in s is
+// exhausted.
+static int read_characters(stream_t *s, uint8_t *dst, int dstsize, int utf16)
 {
-    mpv_parse_linebuf_clear(lb);
-    size_t read_total = 0;
-
     if (utf16 == 1 || utf16 == 2) {
-        uint16_t pending_hi = 0;
+        uint8_t *cur = dst;
         while (1) {
-            uint16_t unit = stream_read_word_endian(s, utf16 == 2);
+            if ((cur - dst) + 8 >= dstsize) // PUT_UTF8 writes max. 8 bytes
+                return -1; // line too long
+            uint32_t c;
+            uint8_t tmp;
+            GET_UTF16(c, stream_read_word_endian(s, utf16 == 2), return -1;)
             if (s->eof)
-                break;
-            int32_t st = mpv_parse_linebuf_push_utf16(lb, unit, &pending_hi);
-            if (st < 0) {
-                MP_WARN(s, "error reading UTF-16 line\n");
-                return false;
-            }
-            read_total++;
-            if (st > 0)
+                break; // legitimate EOF; ignore the case of partial reads
+            PUT_UTF8(c, tmp, *cur++ = tmp;)
+            if (c == '\n')
                 break;
         }
+        return cur - dst;
     } else {
-        while (1) {
-            uint8_t buf[1024];
-            int buf_len = stream_read_peek(s, buf, sizeof(buf));
-            if (buf_len <= 0)
-                break;
-            uint8_t *end = memchr(buf, '\n', buf_len);
-            int len = end ? (int)(end - buf + 1) : buf_len;
-            if (!mpv_parse_linebuf_push_bytes(lb, buf, (size_t)len)) {
-                MP_WARN(s, "error reading line\n");
-                return false;
-            }
-            stream_seek_skip(s, stream_tell(s) + len);
-            read_total += (size_t)len;
-            if (end)
-                break;
-        }
+        uint8_t buf[1024];
+        int buf_len = stream_read_peek(s, buf, sizeof(buf));
+        uint8_t *end = memchr(buf, '\n', buf_len);
+        int len = end ? end - buf + 1 : buf_len;
+        if (len > dstsize)
+            return -1; // line too long
+        memcpy(dst, buf, len);
+        stream_seek_skip(s, stream_tell(s) + len);
+        return len;
     }
-
-    if (!stream_read_peek(s, &(char){0}, 1) && read_total == 0)
-        return false; // legitimate EOF
-    return true;
 }
 
-static bstr pl_get_line0(struct pl_parser *p)
+// On error, or if the line is larger than max-1, return NULL and unset s->eof.
+// On EOF, return NULL, and s->eof will be set.
+// Otherwise, return the line (including \n or \r\n at the end of the line).
+// If the return value is non-NULL, it's always the same as mem.
+// utf16: 0: UTF8 or 8 bit legacy, 1: UTF16-LE, 2: UTF16-BE
+static char *read_line(stream_t *s, char *mem, int max, int utf16)
 {
-    if (!read_line_into_buf(p->s, p->linebuf, p->utf16)) {
-        p->error |= !p->s->eof;
-        return (bstr){0};
+    if (max < 1)
+        return NULL;
+    int read = 0;
+    while (1) {
+        // Reserve 1 byte of ptr for terminating \0.
+        int l = read_characters(s, &mem[read], max - read - 1, utf16);
+        if (l < 0 || memchr(&mem[read], '\0', l)) {
+            MP_WARN(s, "error reading line\n");
+            return NULL;
+        }
+        read += l;
+        if (l == 0 || (read > 0 && mem[read - 1] == '\n'))
+            break;
     }
-    size_t out_len = 0;
-    const char *ptr = mpv_parse_linebuf_finalize(p->linebuf, &out_len);
-    return (bstr){(char *)ptr, (int)out_len};
+    mem[read] = '\0';
+    if (!stream_read_peek(s, &(char){0}, 1) && read == 0) // legitimate EOF
+        return NULL;
+    return mem;
+}
+
+static char *pl_get_line0(struct pl_parser *p)
+{
+    char *res = read_line(p->s, p->buffer, sizeof(p->buffer), p->utf16);
+    if (res) {
+        int len = strlen(res);
+        if (len > 0 && res[len - 1] == '\n')
+            res[len - 1] = '\0';
+    } else {
+        p->error |= !p->s->eof;
+    }
+    return res;
 }
 
 static bstr pl_get_line(struct pl_parser *p)
 {
-    bstr line = bstr_strip(pl_get_line0(p));
+    bstr line = bstr_strip(bstr0(pl_get_line0(p)));
     const char *charset = mp_charset_guess(p, p->log, line, p->codepage, 0);
     if (charset && !mp_charset_is_utf8(charset)) {
         bstr utf8 = mp_iconv_to_utf8(p->log, line, charset, 0);
@@ -636,7 +652,6 @@ static int open_file(struct demuxer *demuxer, enum demux_check check)
     struct pl_parser *p = talloc_zero(NULL, struct pl_parser);
     p->global = demuxer->global;
     p->log = demuxer->log;
-    p->linebuf = mpv_parse_linebuf_create();
     p->pl = talloc_zero(p, struct playlist);
     p->real_stream = demuxer->stream;
 
@@ -664,7 +679,6 @@ static int open_file(struct demuxer *demuxer, enum demux_check check)
     free_stream(p->s);
     playlist_clear(p->pl);
     if (!fmt) {
-        mpv_parse_linebuf_destroy(p->linebuf);
         talloc_free(p);
         return -1;
     }
@@ -678,7 +692,6 @@ static int open_file(struct demuxer *demuxer, enum demux_check check)
     demuxer->playlist = talloc_steal(demuxer, p->pl);
     demuxer->filetype = p->format ? p->format : fmt->name;
     demuxer->fully_read = true;
-    mpv_parse_linebuf_destroy(p->linebuf);
     talloc_free(p);
     if (ok)
         demux_close_stream(demuxer);

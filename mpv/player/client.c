@@ -41,9 +41,6 @@
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 #include "osdep/io.h"
-#ifdef _WIN32
-#include "osdep/windows_utils.h"
-#endif
 #include "stream/stream.h"
 
 #include "command.h"
@@ -616,9 +613,6 @@ static MP_THREAD_VOID core_thread(void *p)
 
 static mpv_handle *create_core(bool weak)
 {
-#ifdef _WIN32
-    mp_w32_pin_non_unloadable_deps();
-#endif
     struct MPContext *mpctx = mp_create();
     if (!mpctx)
         return NULL;

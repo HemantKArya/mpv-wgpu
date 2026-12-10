@@ -1,4 +1,4 @@
-project('mpvx',
+project('mpv',
         'c',
         license: ['GPL2+', 'LGPL2.1+'],
         license_files: ['LICENSE.GPL', 'LICENSE.LGPL', 'Copyright'],
@@ -32,8 +32,6 @@ libplacebo = dependency('libplacebo', version: '>=7.387.0',
 
 libass = dependency('libass', version: '>= 0.12.2')
 
-subdir('rust')
-
 # the dependency order of libass -> ffmpeg is necessary due to
 # static linking symbol resolution between fontconfig and MinGW
 dependencies = [libass,
@@ -43,8 +41,7 @@ dependencies = [libass,
                 libavutil,
                 libplacebo,
                 libswresample,
-                libswscale,
-                rust_dep]
+                libswscale]
 
 # Keeps track of all enabled/disabled features
 features = {
@@ -98,7 +95,6 @@ sources = files(
     'demux/codec_tags.c',
     'demux/cue.c',
     'demux/cache.c',
-    'demux/avio_crypto.c',
     'demux/demux.c',
     'demux/demux_cue.c',
     'demux/demux_disc.c',
@@ -183,7 +179,6 @@ sources = files(
     'player/osd.c',
     'player/playloop.c',
     'player/screenshot.c',
-    'player/seek_preview.c',
     'player/scripting.c',
     'player/sub.c',
     'player/video.c',
@@ -196,7 +191,6 @@ sources = files(
     'stream/cookies.c',
     'stream/network.c',
     'stream/stream.c',
-    'stream/stream_fasthttp.c',
     'stream/stream_aes_ctr.c',
     'stream/stream_avdevice.c',
     'stream/stream_cb.c',
@@ -217,7 +211,6 @@ sources = files(
     'sub/dec_sub.c',
     'sub/draw_bmp.c',
     'sub/filter_sdh.c',
-    'sub/filter_regex.c',
     'sub/img_convert.c',
     'sub/lavc_conv.c',
     'sub/osd.c',
@@ -460,7 +453,8 @@ if posix
     endif
     sources += files('input/ipc-unix.c',
                      'osdep/poll_wrapper.c',
-                     'osdep/terminal-unix.c')
+                     'osdep/terminal-unix.c',
+                     'sub/filter_regex.c')
 endif
 
 if posix and not features['cocoa']
@@ -648,7 +642,8 @@ libcurl = dependency('libcurl', version: '>= 7.88.0', required: get_option('libc
 features += {'libcurl': libcurl.found()}
 if features['libcurl']
     dependencies += [libcurl]
-    sources += files('stream/stream_curl.c')
+    sources += files('demux/avio_crypto.c',
+                     'stream/stream_curl.c')
 endif
 
 cdda_opt = get_option('cdda').require(
@@ -1848,21 +1843,9 @@ major = client_h_define.split('|')[0].split('<<')[0].strip('() ')
 minor = client_h_define.split('|')[1].strip('() ')
 client_api_version = major + '.' + minor + '.0'
 
-net_exports = {}
-if win32 and get_option('default_library') != 'static'
-    net_exports = {'vs_module_defs': files('rust/net-exports.def')[0]}
-endif
-
-libmpv_link_args = cc.get_supported_link_arguments(['-Wl,-Bsymbolic'])
-if features['android']
-    # Attach these flags to the target so they apply to both C and C++ linkers.
-    libmpv_link_args += ['-Wl,-z,max-page-size=16384', '-Wl,-u,av_jni_set_java_vm']
-endif
-
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',
-                 kwargs: net_exports,
                  include_directories: incdir_public,
-                 link_args: libmpv_link_args,
+                 link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),
                  version: client_api_version, install: get_option('libmpv'),
                  build_by_default: get_option('libmpv'))
 
@@ -1876,7 +1859,6 @@ if get_option('libmpv')
                'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
                'include/mpv/stream_cb.h']
     install_headers(headers, subdir: 'mpv')
-    install_headers(source_root / '..' / 'mpv-net' / 'include' / 'mpv_net.h', subdir: 'mpv')
 
     # Allow projects to build with libmpv by cloning into ./subprojects/mpv
     libmpv_dep = declare_dependency(include_directories: incdir_public, link_with: libmpv)

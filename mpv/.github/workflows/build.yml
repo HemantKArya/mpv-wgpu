@@ -414,9 +414,13 @@ jobs:
           fi
           if brew list ffmpeg &> /dev/null; then brew unlink ffmpeg; fi
           if brew list openssl@1.1 &> /dev/null; then brew rm openssl@1.1; fi
-          brew install -q autoconf automake pkgconf libtool python freetype fribidi little-cms2 \
-            luajit libass meson rust uchardet mujs molten-vk \
-            libarchive libbluray libcdio-paranoia libdvdnav libdvdread rubberband vapoursynth zimg
+          brew install -q autoconf automake curl pkgconf libtool python freetype fribidi little-cms2 \
+            luajit libass meson rust uchardet mujs molten-vk vulkan-loader vulkan-headers \
+            libarchive libbluray libcaca libcdio-paranoia libdvdnav libdvdread libsixel rubberband vapoursynth zimg
+          brew install -q --only-dependencies libplacebo
+          brew deps ffmpeg-full | grep -v "^libplacebo$" | xargs brew install -q
+          brew list libplacebo &>/dev/null && brew upgrade --fetch-HEAD libplacebo || brew install -q --HEAD libplacebo
+          brew link libplacebo
           brew list ffmpeg-full &>/dev/null && brew upgrade --fetch-HEAD ffmpeg-full || brew install -q --HEAD ffmpeg-full
           brew link ffmpeg-full
           brew cleanup -s
@@ -557,6 +561,7 @@ jobs:
           apk update
           apk add \
               binutils \
+              curl-dev \
               ffmpeg-dev \
               gcc \
               git \
@@ -564,6 +569,8 @@ jobs:
               libass-dev \
               lua5.2-dev \
               pulseaudio-dev \
+              libplacebo-dev \
+              libsixel-dev \
               libx11-dev \
               libxfixes-dev \
               libxkbcommon-dev \
@@ -785,10 +792,12 @@ jobs:
           update: true
           install: git
           pacboy: >-
+            amf-headers:p
             angleproject:p
             ca-certificates:p
             cc:p
             cppwinrt:p
+            curl:p
             ffmpeg:p
             lcms2:p
             libarchive:p
@@ -797,6 +806,7 @@ jobs:
             libdvdnav:p
             libdvdread:p
             libjpeg-turbo:p
+            libplacebo:p
             lua51:p
             meson:p
             ninja:p
@@ -805,8 +815,11 @@ jobs:
             rst2pdf:p
             rubberband:p
             rust:p
+            shaderc:p
+            spirv-cross:p
             uchardet:p
             vapoursynth:p
+            vulkan-devel:p
 
       - name: Build with meson
         id: build

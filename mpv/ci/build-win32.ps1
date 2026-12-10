@@ -260,13 +260,30 @@ $projects = @(
         URL = "https://github.com/libass/libass"
         Revision = "master"
     },
-    $@{
+    @{
+        Path = "$subprojects/libplacebo.wrap"
+        URL = "https://code.videolan.org/videolan/libplacebo.git"
+        Revision = "master"
+    },
+    @{
         Path = "$subprojects/dav1d.wrap"
         URL = "https://code.videolan.org/videolan/dav1d"
         Revision = "master"
         Provides = @(
             "dav1d = dav1d_dep"
         )
+    },
+    @{
+        Path = "$subprojects/spirv-cross.wrap"
+        URL = "https://github.com/KhronosGroup/SPIRV-Cross"
+        Revision = "main"
+        Method = "cmake"
+    },
+    @{
+        Path = "$subprojects/vulkan-loader.wrap"
+        URL = "https://github.com/KhronosGroup/Vulkan-Loader"
+        Revision = "main"
+        Method = "cmake"
     },
     @{
         Path = "$subprojects/libjxl-cmake.wrap"
@@ -301,6 +318,7 @@ clone-recursive = true
 meson setup build `
     --wrap-mode=forcefallback `
     -Ddefault_library=static `
+    -Dc_args="-I$amfExtractPath" `
     -Dlibmpv=false `
     -Dtests=true `
     -Dgpl=true `
@@ -308,6 +326,7 @@ meson setup build `
     -Dffmpeg:tests=enabled `
     -Dffmpeg:programs=enabled `
     -Dffmpeg:sdl2=disabled `
+    -Dffmpeg:vulkan=auto `
     -Dffmpeg:libdav1d=enabled `
     -Dffmpeg:libjxl=enabled `
     -Dffmpeg:libaom=enabled `
@@ -319,20 +338,31 @@ meson setup build `
     -Dlibjpeg-turbo:tests=disabled `
     -Dlibusb:tests=false `
     -Dlibusb:examples=false `
+    -Dlibplacebo:demos=false `
+    -Dlibplacebo:lcms=enabled `
+    -Dlibplacebo:shaderc=enabled `
+    -Dlibplacebo:tests=false `
+    -Dlibplacebo:vulkan=enabled `
+    -Dlibplacebo:d3d11=enabled `
     -Dlibpsl:tests=false `
     -Dxxhash:inline-all=true `
     -Dxxhash:cli=false `
     -Dluajit:amalgam=true `
+    -Damf=enabled `
+    -Dd3d11=enabled `
     -Dsubrandr=enabled `
     -Dvapoursynth=enabled `
+    -Dvulkan=enabled `
     -Djavascript=enabled `
     -Dwin32-smtc=enabled `
     -Dlua=luajit `
+    -Ddrm=disabled `
     -Dlibarchive=disabled `
     -Drubberband=disabled `
     -Dwayland=disabled `
     -Dx11=disabled
 ninja -C build mpv.exe mpv.com
+cp ./build/subprojects/vulkan-loader/vulkan.dll ./build/vulkan-1.dll
 cp ./etc/mpv-*.bat ./build
 python ci/build-details.py build | Out-File -Encoding ascii build/build-details.md
 ./build/mpv.com -v --no-config

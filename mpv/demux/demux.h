@@ -27,7 +27,6 @@
 #include "misc/bstr.h"
 #include "common/common.h"
 #include "common/tags.h"
-#include "stream/stream.h"
 #include "packet.h"
 #include "stheader.h"
 
@@ -60,10 +59,6 @@ struct demux_reader_state {
     // level seek.
     int num_seek_ranges;
     struct demux_seek_range seek_ranges[MAX_SEEK_RANGES];
-    bool has_fasthttp_stats;
-    struct stream_fasthttp_stats fasthttp_stats;
-    bool has_abr_variants;
-    struct stream_abr_variants abr_variants;
 };
 
 extern const struct m_sub_options demux_conf;
@@ -71,7 +66,6 @@ extern const struct m_sub_options demux_conf;
 struct demux_opts {
     int enable_cache;
     bool disk_cache;
-    bool low_memory;
     int64_t max_bytes;
     int64_t max_bytes_bw;
     bool donate_fw;
@@ -134,8 +128,6 @@ enum demux_event {
 
 struct demuxer;
 struct timeline;
-struct AVPacket;
-struct AVCodecParameters;
 
 /**
  * Demuxer description structure
@@ -242,7 +234,6 @@ typedef struct demuxer {
     char *server_filename; // same as stream->server_filename
     bool seekable;
     bool partially_seekable; // true if _maybe_ seekable; implies seekable=true
-    bool seek_failed;        // set by low-level demuxer if last seek failed
     double start_time;
     double duration;  // -1 if unknown
     // File format allows PTS resets (even if the current file is without)
@@ -391,14 +382,6 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
                                      bool for_end);
 
 bool demux_is_network_cached(demuxer_t *demuxer);
-bool demux_set_abr_variant(struct demuxer *demuxer, int variant);
-bool demux_update_stream_url(struct demuxer *demuxer, const char *new_url);
-bool demux_copy_cached_keyframe(struct demuxer *demuxer,
-                                struct sh_stream *sh,
-                                double target_pts,
-                                struct AVPacket **out_avpkt,
-                                struct AVCodecParameters **out_codecpar,
-                                double *out_kf_pts);
 
 void demux_report_unbuffered_read_bytes(struct demuxer *demuxer, int64_t new);
 int64_t demux_get_bytes_read_hack(struct demuxer *demuxer);

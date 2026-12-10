@@ -350,10 +350,14 @@ _curl () {
 }
 _curl_mark=lib/libcurl.dll.a
 
-for x in iconv zlib-ng nv-headers dav1d lcms2; do
+for x in iconv zlib-ng shaderc spirv-cross amf-headers nv-headers dav1d lcms2; do
     build_if_missing $x
 done
-for x in ffmpeg freetype fribidi harfbuzz libass luajit; do
+if [[ "$TARGET" != "i686-"* ]]; then
+    build_if_missing vulkan-headers
+    build_if_missing vulkan-loader
+fi
+for x in ffmpeg libplacebo freetype fribidi harfbuzz libass luajit curl; do
     build_if_missing $x
 done
 if [[ "$TARGET" != "i686-"* ]]; then
@@ -379,9 +383,8 @@ mpv_args=(
     --force-fallback-for=mujs
     -Dmujs:werror=false
     -Dmujs:default_library=static
-    -Drust-target="$RUST_TARGET"
     -Dlua=luajit
-    -Djavascript=enabled
+    -D{amf,shaderc,spirv-cross,d3d11,javascript,libcurl}=enabled
 )
 meson setup $build "${mpv_args[@]}"
 meson compile -C $build
@@ -407,9 +410,10 @@ if [ "$2" = pack ]; then
         # ffmpeg
         av*.dll sw*.dll postproc-[0-9]*.dll
         # everything else
-        subrandr-[0-9]*.dll lib{ass,freetype,fribidi,harfbuzz,iconv}-[0-9]*.dll
-        lib{dav1d,lcms2,zlib1}.dll
+        subrandr-[0-9]*.dll lib{ass,freetype,fribidi,harfbuzz,iconv,placebo}-[0-9]*.dll
+        lib{curl,shaderc_shared,spirv-cross-c-shared,dav1d,lcms2,zlib1}.dll
     )
+    [[ -f vulkan-1.dll ]] && dlls+=(vulkan-1.dll)
     mv -v "${dlls[@]}" ..
     popd
     rm -rf artifact/tmp

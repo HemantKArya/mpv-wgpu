@@ -36,8 +36,6 @@ struct mp_network_opts {
     char *tls_key_file;
     double timeout;
     char *http_proxy;
-    char *no_proxy;
-    bool http_proxy_http1;
 };
 
 extern const struct m_sub_options mp_network_conf;

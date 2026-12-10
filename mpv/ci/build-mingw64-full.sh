@@ -59,6 +59,16 @@ make TARGET_SYS=Windows PREFIX="$FFBUILD_PREFIX" HOST_CC="$HOST_CC" \
 popd
 endgroup
 
+group "Building libsixel"
+$gitclone https://github.com/saitoha/libsixel.git
+pushd libsixel
+./configure --prefix="$FFBUILD_PREFIX" --host="$FFBUILD_TOOLCHAIN" --disable-shared \
+            --disable-{img2sixel,sixel2png,python} --without-{jpeg,libcurl,png}
+make -j"$(nproc)"
+make install
+popd
+endgroup
+
 group "Building libarchive"
 $gitclone https://github.com/libarchive/libarchive.git
 mkdir -p libarchive/build
@@ -129,11 +139,10 @@ mpv_args=(
     --force-fallback-for=mujs
     -Dmujs:werror=false
     -Dmujs:default_library=static
-    -Drust-target="$FFBUILD_RUST_TARGET"
     -Dlua=luajit
-    -D{iconv,javascript,lcms2,libarchive,libbluray}=enabled
-    -D{sdl2-audio,sdl2-gamepad}=enabled
-    -D{subrandr,uchardet,vapoursynth}=enabled
+    -D{amf,d3d11,iconv,javascript,lcms2,libarchive,libbluray,libcurl}=enabled
+    -D{sdl2-audio,sdl2-gamepad,sdl2-video}=enabled
+    -D{shaderc,sixel,spirv-cross,subrandr,uchardet,vapoursynth,vulkan}=enabled
     -D{win32-smtc,zimg}=enabled
 )
 if $gpl; then

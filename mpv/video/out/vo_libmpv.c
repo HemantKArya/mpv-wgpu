@@ -467,8 +467,6 @@ uint64_t mpv_render_context_update(mpv_render_context *ctx)
 int mpv_render_context_set_parameter(mpv_render_context *ctx,
                                      mpv_render_param param)
 {
-    if (!ctx->renderer->fns->set_parameter)
-        return MPV_ERROR_NOT_IMPLEMENTED;
     return ctx->renderer->fns->set_parameter(ctx->renderer, param);
 }
 
@@ -601,10 +599,8 @@ static void run_control_on_render_thread(void *p)
         mp_mutex_lock(&ctx->lock);
         struct vo_frame *frame = vo_frame_ref(ctx->cur_frame);
         mp_mutex_unlock(&ctx->lock);
-        if (frame && ctx->renderer->fns->screenshot) {
+        if (frame && ctx->renderer->fns->screenshot)
             ctx->renderer->fns->screenshot(ctx->renderer, frame, data);
-            ret = VO_TRUE;
-        }
         talloc_free(frame);
         break;
     }

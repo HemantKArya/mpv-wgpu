@@ -389,16 +389,6 @@ static void adjust_sync(struct MPContext *mpctx, double v_pts, double frame_time
     double a_pts = written_audio_pts(mpctx) + opts->audio_delay - mpctx->delay;
     double av_delay = a_pts - v_pts;
 
-    // On network/streaming sources, large epoch jumps should re-anchor cleanly
-    // instead of winding up A/V delay feedback over many seconds.
-    if (fabs(av_delay) > 5.0 && mpctx->demuxer &&
-        (mpctx->demuxer->is_network || mpctx->demuxer->is_streaming))
-    {
-        mpctx->delay += av_delay * 0.5;
-        mpctx->total_avsync_change = 0;
-        return;
-    }
-
     double change = av_delay * 0.1;
     double factor = fabs(av_delay) < 0.3 ? 0.1 : 0.4;
     double max_change = opts->default_max_pts_correction >= 0 ?
@@ -428,22 +418,13 @@ static void handle_new_frame(struct MPContext *mpctx)
     mpctx->next_pts_unrounded = pts;
     if (mpctx->video_pts != MP_NOPTS_VALUE) {
         frame_time = pts - mpctx->video_pts;
-        bool is_net = mpctx->demuxer &&
-                      (mpctx->demuxer->is_network || mpctx->demuxer->is_streaming);
         double tolerance = mpctx->demuxer->ts_resets_possible &&
-                           !is_sparse ? 5.0 : 1e4;
+                           !is_sparse ? 5 : 1e4;
         if (frame_time <= 0 || frame_time >= tolerance) {
             // Assume a discontinuity.
             MP_WARN(mpctx, "Invalid video timestamp: %f -> %f\n",
                     mpctx->video_pts, pts);
-            if (is_net && !is_sparse && mpctx->video_status >= STATUS_PLAYING) {
-                double nom = mpctx->past_frames[0].approx_duration;
-                frame_time = (nom > 0.005 && nom < 0.2) ? nom : (1.0 / 30.0);
-                if (fabs(mpctx->delay) > 2.0)
-                    mpctx->delay = 0;
-            } else {
-                frame_time = 0;
-            }
+            frame_time = 0;
         } else {
             // The timestamps of the file are rounded, and frames of one rate
             // come 42, 42 and 41 ms apart. The frame is paced by the time of

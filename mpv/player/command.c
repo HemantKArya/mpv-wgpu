@@ -46,7 +46,6 @@
 #include "common/stats.h"
 #include "filters/f_decoder_wrapper.h"
 #include "command.h"
-#include "seek_preview.h"
 #include "osdep/als.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
@@ -1568,27 +1567,6 @@ static int mp_property_playback_abort(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, !mpctx->playing || mpctx->stop_play);
 }
 
-static int mp_property_seek_preview_active(void *ctx, struct m_property *prop,
-                                           int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    return m_property_bool_ro(action, arg, seek_preview_is_active(mpctx));
-}
-
-static int mp_property_seek_preview_serial(void *ctx, struct m_property *prop,
-                                           int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    return m_property_int64_ro(action, arg, seek_preview_get_serial(mpctx));
-}
-
-static int mp_property_seek_preview_source(void *ctx, struct m_property *prop,
-                                           int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    return m_property_strdup_ro(action, arg, seek_preview_get_source(mpctx));
-}
-
 static int mp_property_cache_speed(void *ctx, struct m_property *prop,
                                    int action, void *arg)
 {
@@ -1729,118 +1707,6 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
         node_map_add_double(sub, "end", range->end);
     }
 
-    return M_PROPERTY_OK;
-}
-
-static int mp_property_network_stats(void *ctx, struct m_property *prop,
-                                     int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    if (!mpctx->demuxer)
-        return M_PROPERTY_UNAVAILABLE;
-
-    struct demux_reader_state s;
-    demux_get_reader_state(mpctx->demuxer, &s);
-    if (!s.has_fasthttp_stats)
-        return M_PROPERTY_UNAVAILABLE;
-
-    if (action == M_PROPERTY_GET_TYPE) {
-        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
-        return M_PROPERTY_OK;
-    }
-    if (action != M_PROPERTY_GET)
-        return M_PROPERTY_NOT_IMPLEMENTED;
-
-    struct mpv_node *r = (struct mpv_node *)arg;
-    node_init(r, MPV_FORMAT_NODE_MAP, NULL);
-
-    const struct stream_fasthttp_stats *st = &s.fasthttp_stats;
-    node_map_add_int64(r, "bytes-downloaded", (int64_t)st->bytes_downloaded);
-    node_map_add_int64(r, "cache-hits", (int64_t)st->cache_hits);
-    node_map_add_int64(r, "bandwidth-bps", (int64_t)st->bandwidth_bps);
-    node_map_add_int64(r, "active-requests", (int64_t)st->active_requests);
-    node_map_add_int64(r, "retries", (int64_t)st->retries);
-    node_map_add_int64(r, "seeks", (int64_t)st->seeks);
-    node_map_add_int64(r, "current-variant", (int64_t)st->current_variant);
-    node_map_add_int64(r, "cached-ram-bytes", (int64_t)st->cached_ram_bytes);
-    node_map_add_int64(r, "cached-disk-bytes", (int64_t)st->cached_disk_bytes);
-    node_map_add_int64(r, "cached-range-start", (int64_t)st->cached_range_start);
-    node_map_add_int64(r, "cached-range-end", (int64_t)st->cached_range_end);
-    node_map_add_int64(r, "reconnects", (int64_t)st->reconnects);
-    node_map_add_int64(r, "stall-recoveries", (int64_t)st->stall_recoveries);
-    node_map_add_int64(r, "url-refreshes", (int64_t)st->url_refreshes);
-    node_map_add_flag(r, "sequential-seekable", st->is_sequential_seekable);
-
-    return M_PROPERTY_OK;
-}
-
-static int mp_property_abr_variant(void *ctx, struct m_property *prop,
-                                   int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    if (!mpctx->demuxer)
-        return M_PROPERTY_UNAVAILABLE;
-
-    struct demux_reader_state s;
-    demux_get_reader_state(mpctx->demuxer, &s);
-    if (!s.has_abr_variants || s.abr_variants.num_variants <= 0)
-        return M_PROPERTY_UNAVAILABLE;
-
-    switch (action) {
-    case M_PROPERTY_GET_TYPE:
-        *(struct m_option *)arg = (struct m_option){
-            .type = CONF_TYPE_INT,
-            .min = -1,
-            .max = s.abr_variants.num_variants - 1,
-        };
-        return M_PROPERTY_OK;
-    case M_PROPERTY_GET:
-        *(int *)arg = s.abr_variants.current_variant;
-        return M_PROPERTY_OK;
-    case M_PROPERTY_SET: {
-        int val = *(int *)arg;
-        if (!demux_set_abr_variant(mpctx->demuxer, val))
-            return M_PROPERTY_ERROR;
-        mp_notify_property(mpctx, "abr-variant");
-        mp_notify_property(mpctx, "fast-http-abr-variant");
-        mp_notify_property(mpctx, "network-stats");
-        return M_PROPERTY_OK;
-    }
-    default:
-        return M_PROPERTY_NOT_IMPLEMENTED;
-    }
-}
-
-static int mp_property_abr_variants(void *ctx, struct m_property *prop,
-                                    int action, void *arg)
-{
-    MPContext *mpctx = ctx;
-    if (!mpctx->demuxer)
-        return M_PROPERTY_UNAVAILABLE;
-
-    struct demux_reader_state s;
-    demux_get_reader_state(mpctx->demuxer, &s);
-    if (!s.has_abr_variants)
-        return M_PROPERTY_UNAVAILABLE;
-
-    if (action == M_PROPERTY_GET_TYPE) {
-        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
-        return M_PROPERTY_OK;
-    }
-    if (action != M_PROPERTY_GET)
-        return M_PROPERTY_NOT_IMPLEMENTED;
-
-    struct mpv_node *r = (struct mpv_node *)arg;
-    node_init(r, MPV_FORMAT_NODE_ARRAY, NULL);
-    for (int i = 0; i < s.abr_variants.num_variants; i++) {
-        const struct stream_abr_variant_info *v = &s.abr_variants.variants[i];
-        struct mpv_node *entry = node_array_add(r, MPV_FORMAT_NODE_MAP);
-        node_map_add_int64(entry, "index", i);
-        node_map_add_int64(entry, "bandwidth-bps", (int64_t)v->bandwidth_bps);
-        node_map_add_int64(entry, "width", (int64_t)v->width);
-        node_map_add_int64(entry, "height", (int64_t)v->height);
-        node_map_add_double(entry, "fps", v->frame_rate);
-    }
     return M_PROPERTY_OK;
 }
 
@@ -4194,7 +4060,6 @@ static int mp_property_libass_version(void *ctx, struct m_property *prop,
     return m_property_int64_ro(action, arg, ass_library_version());
 }
 
-
 static int mp_property_libplacebo_version(void *ctx, struct m_property *prop,
                                           int action, void *arg)
 {
@@ -4899,14 +4764,6 @@ static const struct m_property mp_properties_base[] = {
     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
     {"demuxer-start-time", mp_property_demuxer_start_time},
     {"demuxer-cache-state", mp_property_demuxer_cache_state},
-    {"network-stats", mp_property_network_stats},
-    M_PROPERTY_ALIAS("fast-http-stats", "network-stats"),
-    {"abr-variant", mp_property_abr_variant},
-    {"seek-preview-active", mp_property_seek_preview_active},
-    {"seek-preview-source", mp_property_seek_preview_source},
-    {"seek-preview-serial", mp_property_seek_preview_serial},
-    M_PROPERTY_ALIAS("fast-http-abr-variant", "abr-variant"),
-    {"abr-variants", mp_property_abr_variants},
     {"cache-buffering-state", mp_property_cache_buffering},
     {"paused-for-cache", mp_property_paused_for_cache},
     {"demuxer-via-network", mp_property_demuxer_is_network},
@@ -5787,94 +5644,8 @@ static void cmd_overlay_remove(void *p)
     struct MPContext *mpctx = cmd->mpctx;
     struct command_ctx *cmdctx = mpctx->command_ctx;
     int id = cmd->args[0].v.i;
-    if (id >= 0 && id < 64 && id < cmdctx->num_overlays)
+    if (id >= 0 && id < cmdctx->num_overlays)
         replace_overlay(mpctx, id, &(struct overlay){0});
-}
-
-void mp_set_internal_overlay(struct MPContext *mpctx, int slot_id,
-                             struct mp_image *img, int x, int y,
-                             int dw, int dh)
-{
-    if (!mpctx || !mpctx->command_ctx || slot_id < 64) {
-        talloc_free(img);
-        return;
-    }
-    if (!img) {
-        if (slot_id < mpctx->command_ctx->num_overlays)
-            replace_overlay(mpctx, slot_id, &(struct overlay){0});
-        return;
-    }
-    struct overlay ov = {
-        .source = img,
-        .x = x,
-        .y = y,
-        .dw = dw > 0 ? dw : img->w,
-        .dh = dh > 0 ? dh : img->h,
-    };
-    replace_overlay(mpctx, slot_id, &ov);
-}
-
-static void cmd_seek_preview_show(void *p)
-{
-    struct mp_cmd_ctx *cmd = p;
-    seek_preview_show(cmd->mpctx, cmd->args[0].v.d,
-                      cmd->args[1].v.i, cmd->args[2].v.i,
-                      cmd->args[3].v.i, cmd->args[4].v.i,
-                      cmd->args[5].v.i != 0);
-}
-
-static void cmd_seek_preview_frame(void *p)
-{
-    struct mp_cmd_ctx *cmd = p;
-    struct mpv_node *res = &cmd->result;
-    uint8_t *data = NULL;
-    int w = 0, h = 0, stride = 0;
-    double pts = 0;
-    const char *source = NULL;
-    void *tmp = talloc_new(NULL);
-    if (!seek_preview_copy_frame(cmd->mpctx, tmp, &data, &w, &h, &stride,
-                                 &pts, &source)) {
-        talloc_free(tmp);
-        cmd->success = false;
-        return;
-    }
-    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
-    node_map_add_int64(res, "w", w);
-    node_map_add_int64(res, "h", h);
-    node_map_add_int64(res, "stride", stride);
-    node_map_add_double(res, "pts", pts);
-    node_map_add_string(res, "source", source);
-    node_map_add_string(res, "format", "bgra");
-    struct mpv_byte_array *ba =
-        node_map_add(res, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
-    *ba = (struct mpv_byte_array){
-        .data = talloc_steal(ba, data),
-        .size = (size_t)stride * (size_t)h,
-    };
-    talloc_free(tmp);
-}
-
-static void cmd_seek_preview_hide(void *p)
-{
-    struct mp_cmd_ctx *cmd = p;
-    seek_preview_hide(cmd->mpctx);
-}
-
-static void cmd_seek_preview_storyboard(void *p)
-{
-    struct mp_cmd_ctx *cmd = p;
-    int action = cmd->args[0].v.i;
-    if (action == 0) {
-        seek_preview_storyboard_clear(cmd->mpctx);
-    } else if (action == 1) {
-        seek_preview_storyboard_add(cmd->mpctx,
-                                    cmd->args[1].v.s,
-                                    cmd->args[2].v.d,
-                                    cmd->args[3].v.i,
-                                    cmd->args[4].v.i,
-                                    cmd->args[5].v.i,
-                                    cmd->args[6].v.i);
-    }
 }
 
 static void overlay_uninit(struct MPContext *mpctx)
@@ -7860,20 +7631,6 @@ static void cmd_notify_property(void *p)
     mp_notify_property(mpctx, cmd->args[0].v.s);
 }
 
-static void cmd_network_update_url(void *p)
-{
-    struct mp_cmd_ctx *cmd = p;
-    struct MPContext *mpctx = cmd->mpctx;
-    const char *url = cmd->args[0].v.s;
-
-    if (!mpctx->demuxer || !demux_update_stream_url(mpctx->demuxer, url)) {
-        cmd->success = false;
-        return;
-    }
-    mp_notify_property(mpctx, "network-stats");
-    mp_notify_property(mpctx, "fast-http-stats");
-}
-
 /* This array defines all known commands.
  * The first field the command name used in libmpv and input.conf.
  * The second field is the handler function (see mp_cmd_def.handler and
@@ -8450,29 +8207,6 @@ const struct mp_cmd_def mp_cmds[] = {
     { "flush-status-line", cmd_flush_status_line, { {"clear", OPT_BOOL(v.b)} } },
 
     { "notify-property", cmd_notify_property, { {"property", OPT_STRING(v.s)} } },
-
-    { "network-update-url", cmd_network_update_url, { {"url", OPT_STRING(v.s)} } },
-
-    { "seek-preview-show", cmd_seek_preview_show, {
-        {"pts", OPT_DOUBLE(v.d)},
-        {"x", OPT_INT(v.i)},
-        {"y", OPT_INT(v.i)},
-        {"w", OPT_INT(v.i), OPTDEF_INT(0)},
-        {"h", OPT_INT(v.i), OPTDEF_INT(0)},
-        {"output", OPT_CHOICE(v.i, {"overlay", 0}, {"frame", 1}),
-            OPTDEF_INT(0)},
-    }},
-    { "seek-preview-frame", cmd_seek_preview_frame },
-    { "seek-preview-hide", cmd_seek_preview_hide },
-    { "seek-preview-storyboard", cmd_seek_preview_storyboard, {
-        {"action", OPT_CHOICE(v.i, {"clear", 0}, {"add", 1})},
-        {"url", OPT_STRING(v.s), OPTDEF_STR("")},
-        {"duration", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
-        {"rows", OPT_INT(v.i), OPTDEF_INT(0)},
-        {"cols", OPT_INT(v.i), OPTDEF_INT(0)},
-        {"tile_w", OPT_INT(v.i), OPTDEF_INT(0)},
-        {"tile_h", OPT_INT(v.i), OPTDEF_INT(0)},
-    }},
 
     {0}
 };

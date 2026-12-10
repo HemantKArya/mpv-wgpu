@@ -1,6 +1,5 @@
-#include <string.h>
-
-#include "mpv_parse.h"
+#include <regex.h>
+#include <sys/types.h>
 
 #include "common/common.h"
 #include "common/msg.h"
@@ -10,7 +9,8 @@
 
 struct priv {
     int offset;
-    MpvRegexSet *set;
+    regex_t *regexes;
+    int num_regexes;
 };
 
 static bool rf_init(struct sd_filter *ft)
@@ -18,21 +18,31 @@ static bool rf_init(struct sd_filter *ft)
     if (strcmp(ft->codec, "ass") != 0)
         return false;
 
-    if (!ft->opts->rf_enable || !ft->opts->rf_items || !ft->opts->rf_items[0])
+    if (!ft->opts->rf_enable)
         return false;
-
-    size_t count = 0;
-    while (ft->opts->rf_items[count])
-        count++;
 
     struct priv *p = talloc_zero(ft, struct priv);
     ft->priv = p;
 
-    p->set = mpv_parse_regex_create((const char *const *)ft->opts->rf_items, count);
-    if (!p->set) {
-        MP_ERR(ft, "Failed compiling subtitle filter regular expression(s).\n");
-        return false;
+    for (int n = 0; ft->opts->rf_items && ft->opts->rf_items[n]; n++) {
+        char *item = ft->opts->rf_items[n];
+
+        MP_TARRAY_GROW(p, p->regexes, p->num_regexes);
+        regex_t *preg = &p->regexes[p->num_regexes];
+
+        int err = regcomp(preg, item, REG_ICASE | REG_EXTENDED | REG_NOSUB | REG_NEWLINE);
+        if (err) {
+            char errbuf[512];
+            regerror(err, preg, errbuf, sizeof(errbuf));
+            MP_ERR(ft, "Regular expression error: '%s'\n", errbuf);
+            continue;
+        }
+
+        p->num_regexes += 1;
     }
+
+    if (!p->num_regexes)
+        return false;
 
     p->offset = sd_ass_fmt_offset(ft->event_format);
     return true;
@@ -41,10 +51,9 @@ static bool rf_init(struct sd_filter *ft)
 static void rf_uninit(struct sd_filter *ft)
 {
     struct priv *p = ft->priv;
-    if (p && p->set) {
-        mpv_parse_regex_destroy(p->set);
-        p->set = NULL;
-    }
+
+    for (int n = 0; n < p->num_regexes; n++)
+        regfree(&p->regexes[n]);
 }
 
 static struct demux_packet *rf_filter(struct sd_filter *ft,
@@ -57,11 +66,16 @@ static struct demux_packet *rf_filter(struct sd_filter *ft,
     if (ft->opts->rf_plain)
         sd_ass_to_plaintext(&text, text);
 
-    int32_t matched = mpv_parse_regex_first_match(p->set, text, strlen(text));
-    if (matched >= 0) {
-        int level = ft->opts->rf_warn ? MSGL_WARN : MSGL_V;
-        MP_MSG(ft, level, "Matching regex %d => drop: '%s'\n", matched, text);
-        drop = true;
+    for (int n = 0; n < p->num_regexes; n++) {
+        int err = regexec(&p->regexes[n], text, 0, NULL, 0);
+        if (err == 0) {
+            int level = ft->opts->rf_warn ? MSGL_WARN : MSGL_V;
+            MP_MSG(ft, level, "Matching regex %d => drop: '%s'\n", n, text);
+            drop = true;
+            break;
+        } else if (err != REG_NOMATCH) {
+            MP_WARN(ft, "Error on regexec() on regex %d.\n", n);
+        }
     }
 
     talloc_free(text);

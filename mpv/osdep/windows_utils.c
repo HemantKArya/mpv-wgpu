@@ -18,9 +18,7 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
-#include <wctype.h>
 
-#include "config.h"
 #include <windows.h>
 #include <errors.h>
 #include <audioclient.h>
@@ -28,7 +26,6 @@
 #include <dxgi1_2.h>
 #include <ole2.h>
 #include <shobjidl.h>
-#include <tlhelp32.h>
 
 #include "common/common.h"
 #include "windows_utils.h"
@@ -251,51 +248,4 @@ wchar_t *mp_w32_get_shell_link_target(wchar_t *path)
     SAFE_RELEASE(psl);
     SAFE_RELEASE(ppf);
     return buf;
-}
-
-#if HAVE_WIN32_DESKTOP
-static bool wcs_contains_ascii_ci(const wchar_t *haystack, const char *needle)
-{
-    if (!haystack || !needle || !*needle)
-        return false;
-    for (const wchar_t *p = haystack; *p; p++) {
-        const wchar_t *h = p;
-        const char *n = needle;
-        while (*h && *n && towlower((wint_t)*h) == (wint_t)(unsigned char)*n) {
-            h++;
-            n++;
-        }
-        if (!*n)
-            return true;
-    }
-    return false;
-}
-#endif
-
-void mp_w32_pin_non_unloadable_deps(void)
-{
-    static atomic_bool done = false;
-    if (atomic_exchange(&done, true))
-        return;
-
-#if HAVE_WIN32_DESKTOP
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE)
-        return;
-
-    MODULEENTRY32W me;
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me)) {
-        do {
-            if (wcs_contains_ascii_ci(me.szModule, "ggml")) {
-                HMODULE pinned = NULL;
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                    (LPCWSTR)me.modBaseAddr,
-                    &pinned);
-            }
-        } while (Module32NextW(snap, &me));
-    }
-    CloseHandle(snap);
-#endif
 }

@@ -64,7 +64,6 @@ extern const stream_info_t stream_info_bluray;
 extern const stream_info_t stream_info_edl;
 extern const stream_info_t stream_info_libarchive;
 extern const stream_info_t stream_info_cb;
-extern const stream_info_t stream_info_fasthttp;
 extern const stream_info_t stream_info_curl;
 extern const stream_info_t stream_info_env;
 
@@ -101,7 +100,6 @@ static const stream_info_t *const stream_list[] = {
     &stream_info_aes_ctr,
     &stream_info_fd,
     &stream_info_cb,
-    &stream_info_fasthttp,
 #if HAVE_LIBCURL
     &stream_info_curl,
 #endif
@@ -526,13 +524,11 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
     if (s->fill_buffer && !mp_cancel_test(s->cancel))
         res = s->fill_buffer(s, buf, len);
     if (res <= 0) {
-        s->read_error = (res < 0);
         s->eof = 1;
         return 0;
     }
     mp_assert(res <= len);
     // When reading succeeded we are obviously not at eof.
-    s->read_error = false;
     s->eof = 0;
     s->pos += res;
     s->total_unbuffered_read_bytes += res;
@@ -760,7 +756,6 @@ bool stream_seek(stream_t *s, int64_t pos)
              stream_tell(s), pos);
 
     s->eof = 0; // eof should be set only on read; seeking always clears it
-    s->read_error = false;
 
     if (pos < 0) {
         MP_ERR(s, "Invalid seek to negative position %lld!\n", (long long)pos);

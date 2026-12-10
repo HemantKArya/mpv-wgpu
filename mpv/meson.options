@@ -20,7 +20,6 @@ option('lcms2', type: 'feature', value: 'auto', description: 'LCMS2 support')
 option('libarchive', type: 'feature', value: 'auto', description: 'libarchive wrapper for reading zip files and more')
 option('libavdevice', type: 'feature', value: 'auto', description: 'libavdevice')
 option('libbluray', type: 'feature', value: 'auto', description: 'Bluray support')
-option('rust-target', type: 'string', value: '', description: 'Rust target triple for cross compilation')
 option('libcurl', type: 'feature', value: 'auto', description: 'libcurl-based stream backend')
 option('lua',
     type: 'combo',
