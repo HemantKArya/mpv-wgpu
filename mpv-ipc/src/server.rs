@@ -289,6 +289,7 @@ fn spawn_client_task(
             }
 
             let remaining = MAX_LINE_BYTES + 1 - line_buf.len();
+            let mut bounded_reader = tokio::io::AsyncReadExt::take(&mut reader, remaining as u64);
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -342,8 +343,7 @@ fn spawn_client_task(
                         Err(_) => break,
                     }
                 }
-                read_res = tokio::io::AsyncReadExt::take(&mut reader, remaining as u64)
-                    .read_until(b'\n', &mut line_buf) => {
+                read_res = bounded_reader.read_until(b'\n', &mut line_buf) => {
                     match read_res {
                         Ok(0) => break, // EOF
                         Ok(_) => {
@@ -371,8 +371,8 @@ fn spawn_client_task(
                                     Ok(_) => {}
                                     Err(_) => break,
                                 }
-                            } else if n > 0 {
-                                // Partial EOF line without '\n' — ignore cleanly on next read(0)
+                            } else {
+                                break;
                             }
                         }
                         Err(_) => break,
