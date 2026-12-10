@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config meson ninja-build python3 patchelf \
+            pkg-config cmake meson ninja-build python3 patchelf \
             libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libavdevice-dev \
             libass-dev libluajit-5.1-dev libmujs-dev libuchardet-dev liblcms2-dev \
@@ -50,13 +50,22 @@ jobs:
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxext-dev libxfixes-dev libxinerama-dev \
             libxpresent-dev libxrandr-dev libxss-dev libzimg-dev \
-            librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev
+            librubberband-dev libcdio-paranoia-dev libegl-dev libgl-dev \
+            libxcb1-dev libx11-xcb-dev libxrandr-dev libshaderc-dev glslang-dev \
+            libsixel-dev libsdl2-dev libcurl4-openssl-dev libvulkan1
+
+      - name: Build Vulkan SDK
+        run: |
+          bash scripts/build-linux-vulkan.sh "$RUNNER_TEMP/vulkan"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/vulkan/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Configure & compile mpv + libmpv
         run: |
           bash scripts/fetch-libplacebo.sh
           meson setup mpv/build mpv \
-            -Dlibplacebo:vulkan=disabled \
+            -Dforce_fallback_for=libplacebo \
+            -Dlibplacebo:vulkan=enabled \
+            -Dvulkan=enabled \
             --buildtype=release \
             -Dstrip=true \
             -Drust-target=${{ matrix.rust_target }} \
@@ -64,12 +73,13 @@ jobs:
             -Dcplayer=true \
             -Dlibmpv=true \
             -Dlua=luajit \
-            -Djavascript=enabled \
+            -D{javascript,libcurl,sixel,sdl2-audio,sdl2-gamepad,sdl2-video}=enabled \
             -Dmanpage-build=disabled \
             -Dc_args="-O3 -ffunction-sections -fdata-sections" \
             -Dc_link_args="-Wl,--gc-sections"
           meson compile -C mpv/build
           meson test -C mpv/build --print-errorlogs
+          mpv/build/mpv --no-config --gpu-api=help | grep -w vulkan
 
       - name: Strip & package SDK + CLI archives
         run: |
@@ -83,6 +93,9 @@ jobs:
             --version "$VER" \
             --with-cli
           bash scripts/verify-archive.sh dist/libmpv-linux-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
+          package="$(mktemp -d)"
+          tar -xzf dist/mpv-linux-${{ matrix.arch }}.tar.gz -C "$package"
+          "$package/bin/mpv" --no-config --gpu-api=help | grep -w vulkan
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4

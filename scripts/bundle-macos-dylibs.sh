@@ -62,6 +62,24 @@ if [ -f "$BUILD_DIR/mpv" ]; then
   python3 "$mpv_source/TOOLS/osxbundle.py" --skip-deps "$BUILD_DIR/mpv" "$mpv_source"
   mkdir -p "$BUILD_DIR/mpv.app/Contents/lib"
   cp -a "$OUT_DIR"/*.dylib "$BUILD_DIR/mpv.app/Contents/lib/"
+  # The Vulkan loader finds MoltenVK through a manifest, not a Mach-O import.
+  PYTHONPATH="$mpv_source/TOOLS" python3 - "$BUILD_DIR/mpv.app/Contents/MacOS/mpv" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from dylib_unhell import process_vulkan_loader, resources_path
+
+binary = str(Path(sys.argv[1]).resolve())
+manifest_dir = "vulkan/icd.d"
+manifest_name = "MoltenVK_icd.json"
+process_vulkan_loader(binary, manifest_name, manifest_dir, "ICD")
+manifest = Path(resources_path(binary)) / manifest_dir / manifest_name
+library = manifest.parent / json.loads(manifest.read_text())["ICD"]["library_path"]
+if not library.is_file():
+    raise SystemExit(f"MoltenVK missing from the app bundle: {library}")
+PY
+  codesign --force --sign - "$BUILD_DIR/mpv.app/Contents/Frameworks/"*.dylib
   codesign --force --sign - "$BUILD_DIR/mpv.app"
   codesign --verify --deep "$BUILD_DIR/mpv.app"
 fi
