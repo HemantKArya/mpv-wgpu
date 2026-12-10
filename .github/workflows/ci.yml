@@ -258,7 +258,6 @@ jobs:
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dstrip=true \
-            --prefer-static \
             -Dd3d11=enabled \
             -Drust-target=${{ matrix.rust_target }} \
             -Dtests=true \
