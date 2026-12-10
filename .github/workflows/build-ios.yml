@@ -239,7 +239,7 @@ jobs:
             -lc++ -lz -lbz2 -liconv -framework Foundation -framework CoreFoundation \
             -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
             -framework AudioToolbox -framework AVFoundation -framework CoreText \
-            -framework OpenGLES -framework Security -o "$package/smoke"
+            -framework OpenGLES -framework Metal -framework Security -o "$package/smoke"
 
       - name: Upload iOS artifact
         uses: actions/upload-artifact@v4
