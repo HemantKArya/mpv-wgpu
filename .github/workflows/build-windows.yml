@@ -15,7 +15,75 @@ on:
 
 jobs:
   build:
-    name: Windows (${{ matrix.arch }})
+    name: Build portable Windows (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            image: ghcr.io/ffmpeg-builds/ffmpeg-builds/win64-gpl@sha256:82b4a10464b82f718f9d93afcb00db0171240ef17b4475ab23a8900ee1ac6096
+            dlltool_arch: i386:x86-64
+          - arch: aarch64
+            image: ghcr.io/ffmpeg-builds/ffmpeg-builds/winarm64-gpl@sha256:4b0b2aa5b59901cdfd7c2b810fef2e6482f3fa94346600262a270e02a9838659
+            dlltool_arch: arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build mpv and libmpv against static libraries
+        run: bash scripts/build-windows-static.sh
+
+      - name: Verify PE imports and generate the MSVC import library
+        run: |
+          "${FFBUILD_CROSS_PREFIX}strip" --strip-unneeded mpv/build/mpv.{exe,com} mpv/build/libmpv-2.dll
+          python3 scripts/collect-windows-dlls.py --verify-static \
+            mpv/build/mpv.{exe,com} mpv/build/libmpv-2.dll
+          python3 scripts/generate-windows-implib.py \
+            --dll mpv/build/libmpv-2.dll \
+            --def-out mpv/build/mpv.def \
+            --lib-out mpv/build/mpv.lib \
+            --dlltool-arch "${{ matrix.dlltool_arch }}"
+
+      - name: Package and verify archives
+        env:
+          MPVX_PACKAGE_VERSION: ${{ inputs.version || 'dev' }}
+        run: |
+          bash scripts/package-libmpv.sh \
+            --platform windows \
+            --arch "${{ matrix.arch }}" \
+            --build-dir mpv/build \
+            --out-dir dist \
+            --version "$MPVX_PACKAGE_VERSION" \
+            --with-cli
+          bash scripts/verify-archive.sh "dist/libmpv-windows-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
+
+      - name: Prepare native Windows tests
+        run: python3 scripts/test-windows-packages.py stage mpv mpv/build windows-tests
+
+      - name: Upload native tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests-${{ matrix.arch }}
+          path: windows-tests/
+          if-no-files-found: error
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: |
+            dist/libmpv-windows-${{ matrix.arch }}.tar.gz
+            dist/mpv-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  test:
+    name: Test portable Windows (${{ matrix.arch }})
+    needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,150 +92,27 @@ jobs:
           - arch: x86_64
             os: windows-2025
             msys: clang64
-            rust_target: x86_64-pc-windows-gnullvm
-            dlltool_arch: i386:x86-64
           - arch: aarch64
             os: windows-11-arm
             msys: clangarm64
-            rust_target: aarch64-pc-windows-gnullvm
-            dlltool_arch: arm64
-    defaults:
-      run:
-        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
 
       - uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.msys }}
-          update: true
-          install: zip pacman-contrib make nasm
-          pacboy: >-
-            ca-certificates:p
-            cc:p
-            cmake:p
-            meson:p
-            ninja:p
-            pkgconf:p
-            libplacebo:p
-            vulkan-headers:p
-            python:p
-            rust:p
+          pacboy: python:p
 
-      - uses: actions/cache@v4
-        with:
-          path: win-prefix/${{ matrix.arch }}
-          key: win-deps-v4-${{ github.repository }}-${{ matrix.arch }}-${{ hashFiles('scripts/build-windows-deps.sh') }}
-
-      - name: Build static Windows dependencies (FFmpeg + libass stack)
-        run: |
-          bash scripts/build-windows-deps.sh \
-            --prefix "$PWD/win-prefix/${{ matrix.arch }}" \
-            --arch "${{ matrix.arch }}"
-
-      - name: Configure & compile mpv + libmpv
-        run: |
-          PREFIX_WIN="$(cygpath -m "$PWD/win-prefix/${{ matrix.arch }}")"
-          export MSYS2_ENV_CONV_EXCL="PKG_CONFIG_LIBDIR;PKG_CONFIG_PATH"
-          export PKG_CONFIG_PATH="$PREFIX_WIN/lib/pkgconfig"
-          meson setup mpv/build mpv \
-            --buildtype=release \
-            -Dprefer_static=false \
-            -Dstrip=true \
-            -Dd3d11=enabled \
-            -Drust-target=${{ matrix.rust_target }} \
-            -Dtests=true \
-            -Dcplayer=true \
-            -Dlibmpv=true \
-            -Dlua=lua52 \
-            -Djavascript=enabled \
-            -Dmanpage-build=disabled \
-            -Dc_args="-I$PREFIX_WIN/include -O3 -ffunction-sections -fdata-sections" \
-            -Dc_link_args="-L$PREFIX_WIN/lib -Wl,--gc-sections"
-          meson compile -C mpv/build
-          meson test -C mpv/build --print-errorlogs
-
-      - name: Strip binaries, collect runtime DLLs & generate MSVC import library
-        run: |
-          set -euo pipefail
-          llvm-strip --strip-unneeded mpv/build/libmpv-2.dll mpv/build/mpv.exe || true
-          mkdir -p bundle-dlls
-          python3 scripts/collect-windows-dlls.py \
-            --out-dir bundle-dlls \
-            --mingw-prefix "${MINGW_PREFIX:-/${{ matrix.msys }}}" \
-            mpv/build/libmpv-2.dll mpv/build/mpv.exe
-          find bundle-dlls -maxdepth 1 -name '*.dll' -exec llvm-strip --strip-unneeded {} + || true
-          python3 scripts/generate-windows-implib.py \
-            --dll mpv/build/libmpv-2.dll \
-            --def-out mpv/build/mpv.def \
-            --lib-out mpv/build/mpv.lib \
-            --dlltool-arch "${{ matrix.dlltool_arch }}"
-
-      - name: Package & verify archives
-        run: |
-          VER="${{ inputs.version || 'dev' }}"
-          bash scripts/package-libmpv.sh \
-            --platform windows \
-            --arch ${{ matrix.arch }} \
-            --build-dir mpv/build \
-            --out-dir dist \
-            --version "$VER" \
-            --bundle-libs-dir bundle-dlls \
-            --with-cli
-          bash scripts/verify-archive.sh dist/libmpv-windows-${{ matrix.arch }}.tar.gz config/expected-symbols.txt
-
-      - name: Smoke test the packaged CLI and libmpv
-        run: |
-          python3 - "${{ matrix.arch }}" <<'PY'
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tarfile
-          import tempfile
-          import zipfile
-
-          # Let Windows release the DLLs when the child exits, before cleanup.
-          check_sdk = """
-          import ctypes
-          import sys
-
-          load_library_search_dll_load_dir = 0x100
-          load_library_search_system32 = 0x800
-          libmpv = ctypes.WinDLL(
-              sys.argv[1],
-              winmode=load_library_search_dll_load_dir | load_library_search_system32,
-          )
-          libmpv.mpv_client_api_version.restype = ctypes.c_ulong
-          if libmpv.mpv_client_api_version() == 0:
-              raise RuntimeError("libmpv returned an invalid API version")
-          """
-
-          arch = sys.argv[1]
-          with tempfile.TemporaryDirectory() as temp:
-              sdk = Path(temp) / "sdk"
-              cli = Path(temp) / "cli"
-              with tarfile.open(f"dist/libmpv-windows-{arch}.tar.gz") as archive:
-                  archive.extractall(sdk, filter="data")
-              with zipfile.ZipFile(f"dist/mpv-windows-{arch}.zip") as archive:
-                  archive.extractall(cli)
-
-              env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
-              subprocess.run(
-                  [sys.executable, "-c", check_sdk, str(sdk / "bin" / "libmpv-2.dll")],
-                  env=env, check=True, timeout=30,
-              )
-              subprocess.run(
-                  [str(cli / "mpv.exe"), "--no-config", "--version"],
-                  cwd=cli, env=env, check=True, timeout=30,
-              )
-          PY
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: dist-windows-${{ matrix.arch }}
-          path: |
-            dist/libmpv-windows-${{ matrix.arch }}.tar.gz
-            dist/mpv-windows-${{ matrix.arch }}.*
-          if-no-files-found: error
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tests-${{ matrix.arch }}
+          path: windows-tests
+
+      - name: Load packaged libmpv and run playback tests
+        shell: msys2 {0}
+        run: python3 scripts/test-windows-packages.py check mpv windows-tests dist "${{ matrix.arch }}"

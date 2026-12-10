@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect all MSYS2/MinGW runtime DLLs (including transitive deps) for PE binaries."""
+"""Collect runtime DLLs or check that PE binaries only import Windows system DLLs."""
 
 from __future__ import annotations
 
@@ -88,14 +88,15 @@ WINDOWS_SYSTEM_DLLS = frozenset({
 })
 
 
-def is_windows_system_dll(name_lower: str) -> bool:
+def is_windows_system_dll(name_lower: str, *, check_host: bool = True) -> bool:
     if name_lower in WINDOWS_SYSTEM_DLLS:
         return True
     if name_lower.startswith(("api-ms-win-", "ext-ms-win-")):
         return True
-    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
-    if sys_root and os.path.isfile(os.path.join(sys_root, "System32", name_lower)):
-        return True
+    if check_host:
+        sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if sys_root and os.path.isfile(os.path.join(sys_root, "System32", name_lower)):
+            return True
     return False
 
 
@@ -124,6 +125,14 @@ def resolve_mingw_bin(prefix: str) -> str:
 
 
 def get_pe_imports(binary_path: str) -> list[str]:
+    if shutil.which("llvm-readobj"):
+        out = subprocess.check_output(
+            ["llvm-readobj", "--coff-imports", binary_path],
+            text=True,
+            errors="replace",
+        )
+        return re.findall(r"^\s*Name:\s*(\S+\.(?:dll|drv))\s*$", out, flags=re.I | re.M)
+
     for tool in ("llvm-objdump", "objdump"):
         if shutil.which(tool):
             out = subprocess.check_output(
@@ -133,14 +142,6 @@ def get_pe_imports(binary_path: str) -> list[str]:
             )
             return re.findall(r"DLL Name:\s*(\S+)", out, flags=re.IGNORECASE)
 
-    if shutil.which("llvm-readobj"):
-        out = subprocess.check_output(
-            ["llvm-readobj", "--coff-imports", binary_path],
-            text=True,
-            errors="replace",
-        )
-        return re.findall(r"Name:\s*(\S+\.dll)", out, flags=re.IGNORECASE)
-
     raise RuntimeError(
         "No PE inspection tool found (tried llvm-objdump, objdump, llvm-readobj)."
     )
@@ -148,7 +149,9 @@ def get_pe_imports(binary_path: str) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", required=True, help="Directory to copy collected DLLs into")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--out-dir", help="Directory to copy collected DLLs into")
+    mode.add_argument("--verify-static", action="store_true", help="Reject non-system DLL imports")
     parser.add_argument(
         "--mingw-prefix",
         default=os.environ.get("MINGW_PREFIX", "/clang64"),
@@ -156,6 +159,23 @@ def main() -> int:
     )
     parser.add_argument("binaries", nargs="+", help="Root PE binaries to inspect")
     args = parser.parse_args()
+
+    if args.verify_static:
+        failed = False
+        for binary in args.binaries:
+            imports = get_pe_imports(binary)
+            if not imports:
+                raise RuntimeError(f"No PE imports found in {binary}")
+            external = sorted({
+                name.lower() for name in imports
+                if not is_windows_system_dll(name.lower(), check_host=False)
+            })
+            if external:
+                print(f"{binary} imports non-system DLLs: {', '.join(external)}", file=sys.stderr)
+                failed = True
+            else:
+                print(f"{binary}: only Windows system DLL imports")
+        return int(failed)
 
     mingw_bin = resolve_mingw_bin(args.mingw_prefix)
     dll_map: dict[str, str] = {}
