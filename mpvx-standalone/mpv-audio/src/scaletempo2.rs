@@ -16,10 +16,14 @@ fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: NEON is mandatory on AArch64.
         return unsafe { dot_product_neon(&a[..n], &b[..n]) };
     }
-    dot_product_scalar(&a[..n], &b[..n])
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_product_scalar(&a[..n], &b[..n])
+    }
 }
 
 #[inline]
+#[cfg(not(target_arch = "aarch64"))]
 fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;

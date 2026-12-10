@@ -1848,11 +1848,21 @@ client_api_version = major + '.' + minor + '.0'
 # mpvx Rust static library (mpv-net, mpv-cache, mpv-audio, mpv-parse, mpv-ipc)
 mpvx_libdir = get_option('mpvx_libdir')
 mpvx_core_lib = cc.find_library('mpvx_core', dirs: [mpvx_libdir], static: true, required: true)
+mpvx_link_args = []
+if host_machine.system() == 'windows'
+    mpvx_link_args += ['-lws2_32', '-luserenv', '-lbcrypt', '-lntdll', '-lcrypt32', '-lsecur32']
+elif host_machine.system() == 'darwin' or host_machine.system() == 'ios'
+    mpvx_link_args += ['-framework', 'Security', '-framework', 'CoreFoundation', '-lm']
+elif host_machine.system() == 'android'
+    mpvx_link_args += ['-ldl', '-lm']
+else
+    mpvx_link_args += ['-lpthread', '-ldl', '-lm']
+endif
 dependencies += declare_dependency(
     dependencies: [mpvx_core_lib],
     include_directories: include_directories('include'),
     compile_args: ['-DMPVX_UPSTREAM_BUILD=1'],
-    link_args: ['-lpthread', '-ldl', '-lm'],
+    link_args: mpvx_link_args,
 )
 
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',

@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_ios:
+        description: 'Skip iOS builds'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -62,8 +67,13 @@ jobs:
     if: ${{ !inputs.skip_android }}
     uses: ./.github/workflows/build-android.yml
 
+  build-ios:
+    needs: [ci-test]
+    if: ${{ !inputs.skip_ios }}
+    uses: ./.github/workflows/build-ios.yml
+
   publish-release:
-    needs: [build-linux, build-macos, build-windows, build-android]
+    needs: [build-linux, build-macos, build-windows, build-android, build-ios]
     if: ${{ always() && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
