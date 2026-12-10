@@ -109,14 +109,12 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-windows-${{ matrix.arch }}
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-tests-${{ matrix.arch }}
-          path: windows-tests
+          pattern: '{dist-windows,windows-tests}-${{ matrix.arch }}'
+          path: windows-artifacts
 
       - name: Load packaged libmpv and run playback tests
         shell: msys2 {0}
-        run: python3 scripts/test-windows-packages.py check mpv windows-tests dist "${{ matrix.arch }}"
+        run: |
+          arch="${{ matrix.arch }}"
+          python3 scripts/test-windows-packages.py check mpv \
+            "windows-artifacts/windows-tests-$arch" "windows-artifacts/dist-windows-$arch" "$arch"
