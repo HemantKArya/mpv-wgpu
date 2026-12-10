@@ -12,7 +12,10 @@ trap 'rm -rf -- "$work"' EXIT
 jobs="${MPVX_BUILD_JOBS:-$(nproc)}"
 
 fetch() {
-    curl -fsSL --retry 4 "$1" | tar -x -C "$work"
+    local url="$1"
+    local tarball="$work/${url##*/}"
+    curl -fsSL --retry 4 -o "$tarball" "$url"
+    tar -xf "$tarball" -C "$work"
 }
 
 cmake_static() {
