@@ -206,18 +206,40 @@ jobs:
       - name: Package & verify iOS SDK archive
         run: |
           PREFIX="$PWD/ios-prefix/${{ matrix.platform }}-${{ matrix.arch }}"
-          mkdir -p ios-bundle-libs
-          cp -p "$PREFIX/lib/"*.a ios-bundle-libs/
-          cp -p mpv/build/rust/libmpvx_core.a mpv/build/subprojects/libplacebo/src/libplacebo.a ios-bundle-libs/
+          SDK="${{ matrix.sdk }}"
+          mkdir -p ios-sdk
+          xcrun --sdk "$SDK" libtool -static -o ios-sdk/libmpv.a \
+            mpv/build/libmpv.a mpv/build/rust/libmpvx_core.a \
+            mpv/build/subprojects/libplacebo/src/libplacebo.a "$PREFIX/lib/"*.a
           VER="${{ inputs.version || 'dev' }}"
           bash scripts/package-libmpv.sh \
             --platform ${{ matrix.platform }} \
             --arch ${{ matrix.arch }} \
-            --build-dir mpv/build \
+            --build-dir ios-sdk \
             --out-dir dist \
-            --version "$VER" \
-            --bundle-libs-dir ios-bundle-libs
-          bash scripts/verify-archive.sh "dist/libmpv-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
+            --version "$VER"
+          archive="dist/libmpv-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+          bash scripts/verify-archive.sh "$archive" config/expected-symbols.txt
+
+          package="$(mktemp -d)"
+          tar -xzf "$archive" -C "$package"
+          cat > "$package/smoke.c" <<'EOF'
+          #include <mpv/client.h>
+          int main(void) {
+              mpv_handle *mpv = mpv_create();
+              if (!mpv)
+                  return 1;
+              mpv_destroy(mpv);
+              return 0;
+          }
+          EOF
+          xcrun --sdk "$SDK" clang -arch ${{ matrix.arch }} ${{ matrix.min_flag }} \
+            -isysroot "$(xcrun --sdk "$SDK" --show-sdk-path)" \
+            -I"$package/include" "$package/smoke.c" "$package/lib/libmpv.a" \
+            -lc++ -lz -lbz2 -liconv -framework Foundation -framework CoreFoundation \
+            -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+            -framework AudioToolbox -framework AVFoundation -framework CoreText \
+            -framework OpenGLES -framework Security -o "$package/smoke"
 
       - name: Upload iOS artifact
         uses: actions/upload-artifact@v4
