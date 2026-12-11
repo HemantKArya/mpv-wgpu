@@ -51,10 +51,9 @@ jobs:
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           export HOMEBREW_NO_INSTALL_CLEANUP=1
 
-          # Unlink preinstalled conflicting pkg-config@0.29.2 / python symlinks on Intel runners
+          # Remove stray framework Python symlinks and legacy pkg-config@0.29.2 only (keep pkgconf!)
           find /usr/local/bin -lname '*/Library/Frameworks/Python.framework/*' -delete 2>/dev/null || true
           brew unlink pkg-config@0.29.2 2>/dev/null || true
-          brew unlink pkg-config 2>/dev/null || true
 
           if [ -n "${{ matrix.homebrew_commit }}" ]; then
             export HOMEBREW_NO_INSTALL_FROM_API=1
@@ -64,6 +63,9 @@ jobs:
             fi
             git -C "$CORE_REPO" fetch --depth=1 origin "${{ matrix.homebrew_commit }}"
             git -C "$CORE_REPO" checkout --force FETCH_HEAD
+            # Strip deprecated no_autobump! DSL lines removed in newer Homebrew
+            grep -rl "no_autobump!" "$CORE_REPO/Formula" | xargs -r sed -i '' '/no_autobump!/d' 2>/dev/null || \
+              grep -rl "no_autobump!" "$CORE_REPO/Formula" | xargs sed -i '' '/no_autobump!/d' || true
           fi
 
           PKGS=(meson ninja pkgconf ffmpeg libass luajit molten-vk vulkan-headers shaderc little-cms2)
@@ -81,8 +83,8 @@ jobs:
             echo "Installing missing Homebrew packages: ${TO_INSTALL[*]}"
             brew install --overwrite "${TO_INSTALL[@]}"
           fi
-          brew link --overwrite --force pkgconf meson ninja python@3.13 2>/dev/null || true
-          which meson ninja pkg-config
+          brew link --overwrite --force pkgconf meson ninja 2>/dev/null || true
+          which meson ninja pkg-config || which pkgconf
 
       - name: Build libmpvx_core.a
         run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
