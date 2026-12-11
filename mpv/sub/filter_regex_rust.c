@@ -7,6 +7,10 @@
 #include <string.h>
 #include "mpvx.h"
 
+mpvx_regex_t *sd_filter_regex_rust_compile(const char *pattern);
+bool sd_filter_regex_rust_match(const mpvx_regex_t *re, const char *text, size_t len);
+void sd_filter_regex_rust_free(mpvx_regex_t *re);
+
 mpvx_regex_t *sd_filter_regex_rust_compile(const char *pattern)
 {
     if (!pattern)

@@ -13,6 +13,9 @@ void mp_scaletempo2_init(struct mp_scaletempo2 *p, int channels, int rate)
     mp_scaletempo2_destroy(p);
     p->channels = channels;
     p->samples_per_second = rate;
+    float win_ms = (p->opts && p->opts->ola_window_size_ms > 0.0f) ? p->opts->ola_window_size_ms : 12.0f;
+    int hop = (int)((rate * win_ms / 1000.0f) * 0.5f);
+    p->ola_hop_size = hop > 64 ? hop : 256;
     p->rust_wsola = mpvx_wsola_create((uint32_t)rate, (uint32_t)channels, 1.0);
     p->in_frames = 0;
     p->out_frames = 0;

@@ -16,6 +16,7 @@ struct mp_scaletempo2 {
     struct mp_scaletempo2_opts *opts;
     int channels;
     int samples_per_second;
+    int ola_hop_size;
     mpvx_wsola_t *rust_wsola;
     float *in_interleaved;
     int in_frames;

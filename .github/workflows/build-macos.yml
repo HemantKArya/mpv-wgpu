@@ -57,7 +57,6 @@ jobs:
             --buildtype=release \
             -Dlibmpv=true \
             -Dcplayer=true \
-            -Dswift-build=disabled \
             $EXTRA_MESON \
             -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
           ninja -C mpv/build
