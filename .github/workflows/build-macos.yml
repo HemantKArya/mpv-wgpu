@@ -86,8 +86,19 @@ jobs:
           brew link --overwrite --force pkgconf meson ninja 2>/dev/null || true
           which meson ninja pkg-config || which pkgconf
 
-      - name: Build libmpvx_core.a
-        run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+      - name: Build & strip libmpvx_core.a
+        run: |
+          cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          RUST_LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip"
+          LIB="target/${{ matrix.rust_target }}/release-small/libmpvx_core.a"
+          if [ -x "$RUST_LLVM_STRIP" ]; then
+            "$RUST_LLVM_STRIP" --strip-debug "$LIB" || true
+          else
+            xcrun strip -S "$LIB" || true
+          fi
+          ls -lh "$LIB"
 
       - name: Configure and compile mpv + libmpv
         run: |
@@ -107,18 +118,17 @@ jobs:
             -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
           ninja -C mpv/build
 
-      - name: Package & verify player and SDK archives
+      - name: Package & verify self-contained mpv.app and SDK archives
         run: |
-          PLAYER_STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}"
-          SDK_STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}-sdk"
-          mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
-
-          # Player-only archive (executable)
-          cp mpv/build/mpv "$PLAYER_STAGE/bin/mpv"
-          test -s "$PLAYER_STAGE/bin/mpv"
-          tar -czf "mpvx-macos-${{ matrix.arch }}.tar.gz" -C "$PLAYER_STAGE" .
+          # Build self-contained mpv.app bundle (bundles Homebrew dylibs + MoltenVK + rewrites @executable_path)
+          meson compile -C mpv/build macos-bundle
+          codesign --force --deep -s - mpv/build/mpv.app || true
+          ditto -c -k --sequesterRsrc --keepParent mpv/build/mpv.app "$PWD/mpvx-macos-${{ matrix.arch }}.zip"
+          ls -lh "$PWD/mpvx-macos-${{ matrix.arch }}.zip"
 
           # Library / SDK archive (libmpv + libmpvx_core + headers)
+          SDK_STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}-sdk"
+          mkdir -p "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
           for f in mpv/build/libmpv*.dylib; do
             [ -e "$f" ] || [ -L "$f" ] || continue
             [ -d "$f" ] && continue
@@ -130,11 +140,11 @@ jobs:
           tar -czf "mpvx-macos-${{ matrix.arch }}-sdk.tar.gz" -C "$SDK_STAGE" .
           bash ./scripts/verify-archive.sh "mpvx-macos-${{ matrix.arch }}-sdk.tar.gz" config/expected-symbols.txt
 
-      - name: Upload player archive
+      - name: Upload player archive (self-contained mpv.app)
         uses: actions/upload-artifact@v4
         with:
           name: mpvx-macos-${{ matrix.arch }}
-          path: mpvx-macos-${{ matrix.arch }}.tar.gz
+          path: mpvx-macos-${{ matrix.arch }}.zip
 
       - name: Upload SDK archive
         uses: actions/upload-artifact@v4

@@ -66,16 +66,21 @@ jobs:
         if: ${{ !matrix.use_msys_rust }}
         uses: Swatinem/rust-cache@v2
 
-      - name: Build libmpvx_core.a
+      - name: Build & strip libmpvx_core.a
         run: |
           if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
             export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
             which cargo rustc gcc
             cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+            LIB="target/${{ matrix.rust_target }}/release-small/libmpvx_core.a"
           else
             which cargo rustc clang
             cargo build --profile release-small -p mpvx-core
+            LIB="target/release-small/libmpvx_core.a"
           fi
+          strip --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd "$LIB" 2>/dev/null || \
+            llvm-strip --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd "$LIB" 2>/dev/null || true
+          ls -lh "$LIB"
 
       - name: Configure and compile mpv.exe + libmpv-2.dll
         run: |
@@ -99,12 +104,12 @@ jobs:
             -Dmpvx_libdir="$RUST_LIBDIR"
           ninja -C mpv/build
 
-      - name: Package player and SDK archives
+      - name: Package self-contained player and SDK archives
         run: |
           WS="$(cygpath -u "$GITHUB_WORKSPACE")"
           PLAYER_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}"
           SDK_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}-sdk"
-          mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
+          mkdir -p "$PLAYER_STAGE" "$SDK_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
 
           if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
             RUST_LIBDIR="target/${{ matrix.rust_target }}/release-small"
@@ -112,14 +117,29 @@ jobs:
             RUST_LIBDIR="target/release-small"
           fi
 
-          # Player-only archive (executable)
-          cp mpv/build/mpv.exe "$PLAYER_STAGE/bin/"
-          test -s "$PLAYER_STAGE/bin/mpv.exe"
-          (cd "$PLAYER_STAGE" && zip -r "$WS/mpvx-windows-${{ matrix.arch }}.zip" .)
+          bundle_msys_dlls() {
+            local bin="$1" dest="$2"
+            ldd "$bin" | awk '{print $3}' | grep -i "^${MINGW_PREFIX}/bin/.*\.dll$" | sort -u | while read -r dll; do
+              [ -f "$dll" ] && cp -u "$dll" "$dest/"
+            done
+          }
 
-          # Library / SDK archive (libmpv DLL + import lib + libmpvx_core + headers)
+          # Self-contained player archive (mpv.exe + mpv.com + all required MSYS2 runtime DLLs)
+          cp mpv/build/mpv.exe "$PLAYER_STAGE/"
+          [ -f mpv/build/mpv.com ] && cp mpv/build/mpv.com "$PLAYER_STAGE/"
+          strip --strip-unneeded "$PLAYER_STAGE/mpv.exe" 2>/dev/null || llvm-strip --strip-unneeded "$PLAYER_STAGE/mpv.exe" 2>/dev/null || true
+          bundle_msys_dlls mpv/build/mpv.exe "$PLAYER_STAGE"
+          test -s "$PLAYER_STAGE/mpv.exe"
+          echo "Bundled $(ls -1 "$PLAYER_STAGE"/*.dll 2>/dev/null | wc -l) runtime DLLs for Windows ${{ matrix.arch }} player"
+          (cd "$PLAYER_STAGE" && zip -q -r "$WS/mpvx-windows-${{ matrix.arch }}.zip" .)
+
+          # Self-contained Library / SDK archive (libmpv DLL + runtime DLLs + import lib + libmpvx_core + headers)
           for f in mpv/build/libmpv*.dll; do
-            [ -f "$f" ] && cp "$f" "$SDK_STAGE/bin/"
+            if [ -f "$f" ]; then
+              cp "$f" "$SDK_STAGE/bin/"
+              strip --strip-unneeded "$SDK_STAGE/bin/$(basename "$f")" 2>/dev/null || llvm-strip --strip-unneeded "$SDK_STAGE/bin/$(basename "$f")" 2>/dev/null || true
+              bundle_msys_dlls "$f" "$SDK_STAGE/bin"
+            fi
           done
           for f in mpv/build/libmpv*.a; do
             [ -f "$f" ] && cp "$f" "$SDK_STAGE/lib/"
@@ -127,7 +147,7 @@ jobs:
           cp "$RUST_LIBDIR/libmpvx_core.a" "$SDK_STAGE/lib/"
           cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
           cp include/mpvx.h "$SDK_STAGE/include/"
-          (cd "$SDK_STAGE" && zip -r "$WS/mpvx-windows-${{ matrix.arch }}-sdk.zip" .)
+          (cd "$SDK_STAGE" && zip -q -r "$WS/mpvx-windows-${{ matrix.arch }}-sdk.zip" .)
 
       - name: Upload player archive
         uses: actions/upload-artifact@v4

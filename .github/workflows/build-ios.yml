@@ -30,6 +30,18 @@ jobs:
           cargo build --profile release-small --target aarch64-apple-ios -p mpvx-core
           cargo build --profile release-small --target aarch64-apple-ios-sim -p mpvx-core
           cargo build --profile release-small --target x86_64-apple-ios -p mpvx-core
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          RUST_LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip"
+          for slice in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            lib="target/$slice/release-small/libmpvx_core.a"
+            if [ -x "$RUST_LLVM_STRIP" ]; then
+              "$RUST_LLVM_STRIP" --strip-debug "$lib" || true
+            else
+              xcrun strip -S "$lib" || true
+            fi
+            ls -lh "$lib"
+          done
 
       - name: Assemble universal simulator lib & mpvx.xcframework
         run: |

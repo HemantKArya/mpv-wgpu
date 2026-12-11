@@ -60,6 +60,9 @@ jobs:
           export "CARGO_TARGET_${TARGET_UPPER}_AR=${AR}"
 
           cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+          "$TOOLCHAIN/bin/llvm-strip" --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd \
+            "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" || true
+          ls -lh "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a"
 
       - name: Package & verify mpvx-android-${{ matrix.abi }}.tar.gz
         run: |

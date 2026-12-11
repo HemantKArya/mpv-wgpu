@@ -42,8 +42,11 @@ jobs:
             libpipewire-0.3-dev zlib1g-dev liblcms2-dev \
             glslang-dev spirv-headers python3-jinja2 python3-glad
 
-      - name: Build libmpvx_core.a (size-optimized)
-        run: cargo build --profile release-small -p mpvx-core
+      - name: Build & strip libmpvx_core.a (size-optimized)
+        run: |
+          cargo build --profile release-small -p mpvx-core
+          strip --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd target/release-small/libmpvx_core.a || true
+          ls -lh target/release-small/libmpvx_core.a
 
       - name: Configure and compile mpv + libmpv
         run: |
@@ -68,8 +71,9 @@ jobs:
           SDK_STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}-sdk"
           mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
 
-          # Player-only archive (executable)
+          # Player-only archive (stripped executable)
           cp mpv/build/mpv "$PLAYER_STAGE/bin/mpv"
+          strip --strip-unneeded "$PLAYER_STAGE/bin/mpv" || true
           test -s "$PLAYER_STAGE/bin/mpv"
           tar -czf "mpvx-linux-${{ matrix.arch }}.tar.gz" -C "$PLAYER_STAGE" .
 

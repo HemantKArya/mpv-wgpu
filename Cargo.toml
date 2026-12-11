@@ -20,7 +20,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 bytes = "1.7"
 futures-util = "0.3"
 serde_json = "1.0"
-regex = "1.11"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case", "unicode-gencat", "unicode-bool"] }
 aes = "0.8"
 ctr = "0.9"
 cbc = { version = "0.1", features = ["alloc"] }
@@ -43,4 +43,8 @@ inherits = "release"
 opt-level = "z"
 lto = true
 codegen-units = 1
+panic = "abort"
+debug = false
+debug-assertions = false
+overflow-checks = false
 strip = "none"
