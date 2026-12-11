@@ -34,11 +34,36 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Homebrew dependencies
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ matrix.runner }}-${{ matrix.arch }}-v1
+          restore-keys: |
+            brew-${{ matrix.runner }}-${{ matrix.arch }}-
+
+      - name: Install Homebrew dependencies (without upgrading preinstalled deps)
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install --overwrite ffmpeg libplacebo libass luajit meson ninja pkgconf molten-vk vulkan-headers shaderc little-cms2 || true
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+          PKGS=(ffmpeg libass luajit meson ninja pkgconf molten-vk vulkan-headers shaderc little-cms2)
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            PKGS+=(libplacebo)
+          fi
+
+          TO_INSTALL=()
+          for pkg in "${PKGS[@]}"; do
+            if ! brew list --formula "$pkg" >/dev/null 2>&1; then
+              TO_INSTALL+=("$pkg")
+            fi
+          done
+          if [ "${#TO_INSTALL[@]}" -gt 0 ]; then
+            echo "Installing missing Homebrew packages: ${TO_INSTALL[*]}"
+            brew install --overwrite "${TO_INSTALL[@]}" || true
+          fi
           brew link --overwrite --force pkgconf python@3.13 2>/dev/null || true
 
       - name: Build libmpvx_core.a
@@ -62,24 +87,37 @@ jobs:
             -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
           ninja -C mpv/build
 
-      - name: Package & verify mpvx-macos-${{ matrix.arch }}.tar.gz
+      - name: Package & verify player and SDK archives
         run: |
-          STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}"
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
-          cp mpv/build/mpv "$STAGE/bin/mpv"
+          PLAYER_STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}"
+          SDK_STAGE="$PWD/dist/mpvx-macos-${{ matrix.arch }}-sdk"
+          mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
+
+          # Player-only archive (executable)
+          cp mpv/build/mpv "$PLAYER_STAGE/bin/mpv"
+          test -s "$PLAYER_STAGE/bin/mpv"
+          tar -czf "mpvx-macos-${{ matrix.arch }}.tar.gz" -C "$PLAYER_STAGE" .
+
+          # Library / SDK archive (libmpv + libmpvx_core + headers)
           for f in mpv/build/libmpv*.dylib; do
             [ -e "$f" ] || [ -L "$f" ] || continue
             [ -d "$f" ] && continue
-            cp -P "$f" "$STAGE/lib/"
+            cp -P "$f" "$SDK_STAGE/lib/"
           done
-          cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"
-          cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
-          cp include/mpvx.h "$STAGE/include/"
-          tar -czf "mpvx-macos-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
-          bash ./scripts/verify-archive.sh "mpvx-macos-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
+          cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$SDK_STAGE/lib/"
+          cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
+          cp include/mpvx.h "$SDK_STAGE/include/"
+          tar -czf "mpvx-macos-${{ matrix.arch }}-sdk.tar.gz" -C "$SDK_STAGE" .
+          bash ./scripts/verify-archive.sh "mpvx-macos-${{ matrix.arch }}-sdk.tar.gz" config/expected-symbols.txt
 
-      - name: Upload artifact
+      - name: Upload player archive
         uses: actions/upload-artifact@v4
         with:
           name: mpvx-macos-${{ matrix.arch }}
           path: mpvx-macos-${{ matrix.arch }}.tar.gz
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-macos-${{ matrix.arch }}-sdk
+          path: mpvx-macos-${{ matrix.arch }}-sdk.tar.gz

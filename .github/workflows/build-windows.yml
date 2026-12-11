@@ -9,8 +9,28 @@ env:
 
 jobs:
   build:
-    name: Windows x86_64
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            msystem: UCRT64
+            pkg_prefix: mingw-w64-ucrt-x86_64
+            compiler_pkg: mingw-w64-ucrt-x86_64-gcc
+            rust_pkg: ""
+            rust_target: x86_64-pc-windows-gnu
+            use_msys_rust: false
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            pkg_prefix: mingw-w64-clang-aarch64
+            compiler_pkg: mingw-w64-clang-aarch64-clang
+            rust_pkg: mingw-w64-clang-aarch64-rust
+            rust_target: ""
+            use_msys_rust: true
     defaults:
       run:
         shell: msys2 {0}
@@ -18,39 +38,52 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSYS2 MinGW-w64 (UCRT64)
+      - name: Setup MSYS2 (${{ matrix.msystem }})
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: ${{ matrix.msystem }}
           update: true
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-meson
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-libplacebo
-            mingw-w64-ucrt-x86_64-libass
-            mingw-w64-ucrt-x86_64-luajit
+            ${{ matrix.compiler_pkg }}
+            ${{ matrix.rust_pkg }}
+            ${{ matrix.pkg_prefix }}-meson
+            ${{ matrix.pkg_prefix }}-ninja
+            ${{ matrix.pkg_prefix }}-pkgconf
+            ${{ matrix.pkg_prefix }}-ffmpeg
+            ${{ matrix.pkg_prefix }}-libplacebo
+            ${{ matrix.pkg_prefix }}-libass
+            ${{ matrix.pkg_prefix }}-luajit
             git
             zip
 
       - name: Install Rust GNU target (x86_64-pc-windows-gnu)
+        if: ${{ !matrix.use_msys_rust }}
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnu
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Cargo dependencies
+        if: ${{ !matrix.use_msys_rust }}
         uses: Swatinem/rust-cache@v2
 
-      - name: Build libmpvx_core.a (Windows GNU)
+      - name: Build libmpvx_core.a
         run: |
-          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
-          which cargo rustc gcc
-          cargo build --profile release-small --target x86_64-pc-windows-gnu -p mpvx-core
+          if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
+            export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+            which cargo rustc gcc
+            cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
+          else
+            which cargo rustc clang
+            cargo build --profile release-small -p mpvx-core
+          fi
 
       - name: Configure and compile mpv.exe + libmpv-2.dll
         run: |
+          if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
+            RUST_LIBDIR="$(pwd)/target/${{ matrix.rust_target }}/release-small"
+          else
+            RUST_LIBDIR="$(pwd)/target/release-small"
+          fi
           EXTRA_MESON=""
           if ! pkg-config --atleast-version=7.387.0 libplacebo; then
             echo "MSYS2 libplacebo < 7.387.0; cloning libplacebo subproject..."
@@ -63,28 +96,47 @@ jobs:
             -Dlibmpv=true \
             -Dcplayer=true \
             $EXTRA_MESON \
-            -Dmpvx_libdir="$(pwd)/target/x86_64-pc-windows-gnu/release-small"
+            -Dmpvx_libdir="$RUST_LIBDIR"
           ninja -C mpv/build
 
-      - name: Package mpvx-windows-x86_64.zip
+      - name: Package player and SDK archives
         run: |
           WS="$(cygpath -u "$GITHUB_WORKSPACE")"
-          STAGE="$WS/dist/mpvx-windows-x86_64"
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
-          cp mpv/build/mpv.exe "$STAGE/bin/"
+          PLAYER_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}"
+          SDK_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}-sdk"
+          mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
+
+          if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
+            RUST_LIBDIR="target/${{ matrix.rust_target }}/release-small"
+          else
+            RUST_LIBDIR="target/release-small"
+          fi
+
+          # Player-only archive (executable)
+          cp mpv/build/mpv.exe "$PLAYER_STAGE/bin/"
+          test -s "$PLAYER_STAGE/bin/mpv.exe"
+          (cd "$PLAYER_STAGE" && zip -r "$WS/mpvx-windows-${{ matrix.arch }}.zip" .)
+
+          # Library / SDK archive (libmpv DLL + import lib + libmpvx_core + headers)
           for f in mpv/build/libmpv*.dll; do
-            [ -f "$f" ] && cp "$f" "$STAGE/bin/"
+            [ -f "$f" ] && cp "$f" "$SDK_STAGE/bin/"
           done
           for f in mpv/build/libmpv*.a; do
-            [ -f "$f" ] && cp "$f" "$STAGE/lib/"
+            [ -f "$f" ] && cp "$f" "$SDK_STAGE/lib/"
           done
-          cp target/x86_64-pc-windows-gnu/release-small/libmpvx_core.a "$STAGE/lib/"
-          cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
-          cp include/mpvx.h "$STAGE/include/"
-          (cd "$STAGE" && zip -r "$WS/mpvx-windows-x86_64.zip" .)
+          cp "$RUST_LIBDIR/libmpvx_core.a" "$SDK_STAGE/lib/"
+          cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
+          cp include/mpvx.h "$SDK_STAGE/include/"
+          (cd "$SDK_STAGE" && zip -r "$WS/mpvx-windows-${{ matrix.arch }}-sdk.zip" .)
 
-      - name: Upload artifact
+      - name: Upload player archive
         uses: actions/upload-artifact@v4
         with:
-          name: mpvx-windows-x86_64
-          path: mpvx-windows-x86_64.zip
+          name: mpvx-windows-${{ matrix.arch }}
+          path: mpvx-windows-${{ matrix.arch }}.zip
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-windows-${{ matrix.arch }}-sdk
+          path: mpvx-windows-${{ matrix.arch }}-sdk.zip

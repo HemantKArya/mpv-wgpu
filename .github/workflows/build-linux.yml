@@ -62,23 +62,36 @@ jobs:
             -Dmpvx_libdir="$PWD/target/release-small"
           ninja -C mpv/build
 
-      - name: Package & verify mpvx-linux-${{ matrix.arch }}.tar.gz
+      - name: Package & verify player and SDK archives
         run: |
-          STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}"
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
-          cp mpv/build/mpv "$STAGE/bin/mpv"
+          PLAYER_STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}"
+          SDK_STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}-sdk"
+          mkdir -p "$PLAYER_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
+
+          # Player-only archive (executable)
+          cp mpv/build/mpv "$PLAYER_STAGE/bin/mpv"
+          test -s "$PLAYER_STAGE/bin/mpv"
+          tar -czf "mpvx-linux-${{ matrix.arch }}.tar.gz" -C "$PLAYER_STAGE" .
+
+          # Library / SDK archive (libmpv + libmpvx_core + headers)
           for f in mpv/build/libmpv.so*; do
             [ -d "$f" ] && continue
-            cp -P "$f" "$STAGE/lib/"
+            cp -P "$f" "$SDK_STAGE/lib/"
           done
-          cp target/release-small/libmpvx_core.a "$STAGE/lib/"
-          cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
-          cp include/mpvx.h "$STAGE/include/"
-          tar -czf "mpvx-linux-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
-          bash ./scripts/verify-archive.sh "mpvx-linux-${{ matrix.arch }}.tar.gz" config/expected-symbols.txt
+          cp target/release-small/libmpvx_core.a "$SDK_STAGE/lib/"
+          cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
+          cp include/mpvx.h "$SDK_STAGE/include/"
+          tar -czf "mpvx-linux-${{ matrix.arch }}-sdk.tar.gz" -C "$SDK_STAGE" .
+          bash ./scripts/verify-archive.sh "mpvx-linux-${{ matrix.arch }}-sdk.tar.gz" config/expected-symbols.txt
 
-      - name: Upload artifact
+      - name: Upload player archive
         uses: actions/upload-artifact@v4
         with:
           name: mpvx-linux-${{ matrix.arch }}
           path: mpvx-linux-${{ matrix.arch }}.tar.gz
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-linux-${{ matrix.arch }}-sdk
+          path: mpvx-linux-${{ matrix.arch }}-sdk.tar.gz
