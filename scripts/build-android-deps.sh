@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Cross-compile static Android dependencies (freetype, fribidi, harfbuzz, libass, ffmpeg)
+# for building a complete, self-contained libmpv.so with libmpvx_core.a baked in.
+set -euo pipefail
+
+ABI="${1:?Usage: $0 <arm64-v8a|armeabi-v7a|x86_64> <ndk_home> <prefix_dir>}"
+NDK_HOME="${2:?Missing NDK_HOME}"
+PREFIX="$(mkdir -p "$3" && cd "$3" && pwd)"
+
+if [ -f "$PREFIX/.deps-complete-v1" ]; then
+  echo "[CACHE HIT] Android deps already built in $PREFIX"
+  exit 0
+fi
+
+NDK_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+API_LEVEL=24
+
+case "$ABI" in
+  arm64-v8a)
+    NDK_TRIPLE="aarch64-linux-android${API_LEVEL}"
+    AUTOTOOLS_HOST="aarch64-linux-android"
+    FF_ARCH="aarch64"
+    MESON_CPU_FAMILY="aarch64"
+    MESON_CPU="aarch64"
+    EXTRA_CFLAGS="-O2 -fPIC"
+    FF_EXTRA="--enable-neon"
+    ;;
+  armeabi-v7a)
+    NDK_TRIPLE="armv7a-linux-androideabi${API_LEVEL}"
+    AUTOTOOLS_HOST="arm-linux-androideabi"
+    FF_ARCH="arm"
+    MESON_CPU_FAMILY="arm"
+    MESON_CPU="armv7-a"
+    EXTRA_CFLAGS="-O2 -fPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon"
+    FF_EXTRA="--enable-neon --enable-thumb"
+    ;;
+  x86_64)
+    NDK_TRIPLE="x86_64-linux-android${API_LEVEL}"
+    AUTOTOOLS_HOST="x86_64-linux-android"
+    FF_ARCH="x86_64"
+    MESON_CPU_FAMILY="x86_64"
+    MESON_CPU="x86_64"
+    EXTRA_CFLAGS="-O2 -fPIC"
+    FF_EXTRA="--disable-x86asm"
+    ;;
+  *)
+    echo "Unsupported ABI: $ABI" >&2
+    exit 1
+    ;;
+esac
+
+CC="${NDK_BIN}/${NDK_TRIPLE}-clang"
+CXX="${NDK_BIN}/${NDK_TRIPLE}-clang++"
+AR="${NDK_BIN}/llvm-ar"
+RANLIB="${NDK_BIN}/llvm-ranlib"
+STRIP="${NDK_BIN}/llvm-strip"
+NM="${NDK_BIN}/llvm-nm"
+NPROC="$(nproc 2>/dev/null || echo 4)"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+CROSS_FILE="$WORK/android-deps-cross.txt"
+cat > "$CROSS_FILE" <<EOF
+[binaries]
+c = '${CC}'
+cpp = '${CXX}'
+ar = '${AR}'
+strip = '${STRIP}'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = ['-O2', '-fPIC']
+cpp_args = ['-O2', '-fPIC']
+default_library = 'static'
+buildtype = 'release'
+
+[properties]
+pkg_config_libdir = '${PREFIX}/lib/pkgconfig'
+sys_root = '${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot'
+
+[host_machine]
+system = 'android'
+cpu_family = '${MESON_CPU_FAMILY}'
+cpu = '${MESON_CPU}'
+endian = 'little'
+EOF
+
+export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
+download_extract() {
+  local url="$1" dir="$2"
+  echo "=== Downloading $(basename "$url") ==="
+  curl -fsSL --retry 3 "$url" -o "$WORK/archive.tar"
+  mkdir -p "$WORK/$dir"
+  tar -xf "$WORK/archive.tar" -C "$WORK/$dir" --strip-components=1
+  rm -f "$WORK/archive.tar"
+}
+
+# 1. FreeType
+download_extract "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" freetype
+meson setup "$WORK/freetype/build" "$WORK/freetype" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Dzlib=system -Dbzip2=disabled -Dpng=disabled -Dharfbuzz=disabled -Dbrotli=disabled -Dtests=disabled
+ninja -C "$WORK/freetype/build" -j "$NPROC" install
+
+# 2. FriBidi
+download_extract "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz" fribidi
+meson setup "$WORK/fribidi/build" "$WORK/fribidi" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Ddocs=false -Dtests=false -Dbin=false
+ninja -C "$WORK/fribidi/build" -j "$NPROC" install
+
+# 3. HarfBuzz
+download_extract "https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz" harfbuzz
+meson setup "$WORK/harfbuzz/build" "$WORK/harfbuzz" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Dtests=disabled -Ddocs=disabled -Dbenchmarks=disabled \
+  -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dicu=disabled \
+  -Dgraphite2=disabled -Dutilities=disabled -Dfreetype=enabled
+ninja -C "$WORK/harfbuzz/build" -j "$NPROC" install
+
+# 4. libass 0.17.4 (autotools)
+download_extract "https://github.com/libass/libass/releases/download/0.17.4/libass-0.17.4.tar.xz" libass
+(
+  cd "$WORK/libass"
+  CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
+  CFLAGS="$EXTRA_CFLAGS -I${PREFIX}/include" \
+  LDFLAGS="-L${PREFIX}/lib" \
+  ./configure \
+    --host="$AUTOTOOLS_HOST" \
+    --prefix="$PREFIX" \
+    --enable-static --disable-shared \
+    --disable-fontconfig --disable-require-system-font-provider \
+    --disable-libunibreak --disable-asm
+  make -j "$NPROC"
+  make install
+)
+
+# 5. FFmpeg 7.1.1 (static, PIC, MediaCodec + JNI enabled)
+download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
+(
+  cd "$WORK/ffmpeg"
+  ./configure \
+    --prefix="$PREFIX" \
+    --enable-cross-compile \
+    --target-os=android \
+    --arch="$FF_ARCH" \
+    --cc="$CC" \
+    --cxx="$CXX" \
+    --ar="$AR" \
+    --ranlib="$RANLIB" \
+    --strip="$STRIP" \
+    --nm="$NM" \
+    --extra-cflags="$EXTRA_CFLAGS" \
+    --enable-static \
+    --disable-shared \
+    --enable-pic \
+    --disable-programs \
+    --disable-doc \
+    --disable-debug \
+    --disable-avdevice \
+    --disable-symver \
+    --disable-vulkan \
+    --enable-zlib \
+    --enable-jni \
+    --enable-mediacodec \
+    $FF_EXTRA
+  make -j "$NPROC"
+  make install
+)
+
+touch "$PREFIX/.deps-complete-v1"
+echo "[OK] Android static deps installed to $PREFIX"
+ls -lh "$PREFIX/lib/"*.a

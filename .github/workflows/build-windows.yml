@@ -22,6 +22,7 @@ jobs:
             compiler_pkg: mingw-w64-ucrt-x86_64-gcc
             rust_pkg: ""
             rust_target: x86_64-pc-windows-gnu
+            dlltool_arch: i386:x86-64
             use_msys_rust: false
           - arch: arm64
             runner: windows-11-arm
@@ -30,6 +31,7 @@ jobs:
             compiler_pkg: mingw-w64-clang-aarch64-clang
             rust_pkg: mingw-w64-clang-aarch64-rust
             rust_target: ""
+            dlltool_arch: arm64
             use_msys_rust: true
     defaults:
       run:
@@ -104,7 +106,7 @@ jobs:
             -Dmpvx_libdir="$RUST_LIBDIR"
           ninja -C mpv/build
 
-      - name: Package self-contained player and SDK archives
+      - name: Package self-contained player and SDK archives (with MSVC .lib/.def)
         run: |
           WS="$(cygpath -u "$GITHUB_WORKSPACE")"
           PLAYER_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}"
@@ -133,17 +135,32 @@ jobs:
           echo "Bundled $(ls -1 "$PLAYER_STAGE"/*.dll 2>/dev/null | wc -l) runtime DLLs for Windows ${{ matrix.arch }} player"
           (cd "$PLAYER_STAGE" && zip -q -r "$WS/mpvx-windows-${{ matrix.arch }}.zip" .)
 
-          # Self-contained Library / SDK archive (libmpv DLL + runtime DLLs + import lib + libmpvx_core + headers)
+          # Self-contained Library / SDK archive (libmpv DLL + runtime DLLs + MinGW .dll.a + MSVC .lib/.def + libmpvx_core + headers)
+          MPV_DLL_NAME=""
           for f in mpv/build/libmpv*.dll; do
             if [ -f "$f" ]; then
+              MPV_DLL_NAME="$(basename "$f")"
               cp "$f" "$SDK_STAGE/bin/"
-              strip --strip-unneeded "$SDK_STAGE/bin/$(basename "$f")" 2>/dev/null || llvm-strip --strip-unneeded "$SDK_STAGE/bin/$(basename "$f")" 2>/dev/null || true
+              strip --strip-unneeded "$SDK_STAGE/bin/$MPV_DLL_NAME" 2>/dev/null || llvm-strip --strip-unneeded "$SDK_STAGE/bin/$MPV_DLL_NAME" 2>/dev/null || true
               bundle_msys_dlls "$f" "$SDK_STAGE/bin"
             fi
           done
           for f in mpv/build/libmpv*.a; do
             [ -f "$f" ] && cp "$f" "$SDK_STAGE/lib/"
           done
+
+          # Generate MSVC-compatible libmpv.def & libmpv.lib for Visual Studio consumers
+          MPV_DEF="$(find mpv/build -maxdepth 2 -name 'mpv.def' -o -name 'libmpv*.def' | head -n 1 || true)"
+          if [ -n "$MPV_DEF" ] && [ -n "$MPV_DLL_NAME" ]; then
+            cp "$MPV_DEF" "$SDK_STAGE/lib/libmpv.def"
+            if command -v llvm-dlltool >/dev/null 2>&1; then
+              llvm-dlltool -m "${{ matrix.dlltool_arch }}" -d "$SDK_STAGE/lib/libmpv.def" -l "$SDK_STAGE/lib/libmpv.lib" -D "$MPV_DLL_NAME"
+            elif command -v dlltool >/dev/null 2>&1; then
+              dlltool -d "$SDK_STAGE/lib/libmpv.def" -l "$SDK_STAGE/lib/libmpv.lib" -D "$MPV_DLL_NAME"
+            fi
+            ls -lh "$SDK_STAGE/lib/libmpv.def" "$SDK_STAGE/lib/libmpv.lib" || true
+          fi
+
           cp "$RUST_LIBDIR/libmpvx_core.a" "$SDK_STAGE/lib/"
           cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
           cp include/mpvx.h "$SDK_STAGE/include/"

@@ -1,4 +1,4 @@
-name: Build Android (libmpvx_core SDK)
+name: Build Android (full libmpv.so + libmpvx_core SDK)
 
 on:
   workflow_call:
@@ -18,15 +18,28 @@ jobs:
           - abi: arm64-v8a
             rust_target: aarch64-linux-android
             ndk_triple: aarch64-linux-android24
+            cpu_family: aarch64
+            cpu: aarch64
           - abi: armeabi-v7a
             rust_target: armv7-linux-androideabi
             ndk_triple: armv7a-linux-androideabi24
+            cpu_family: arm
+            cpu: armv7-a
           - abi: x86_64
             rust_target: x86_64-linux-android
             ndk_triple: x86_64-linux-android24
+            cpu_family: x86_64
+            cpu: x86_64
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install build tools (meson, ninja, patchelf, jinja2, glad)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config patchelf curl xz-utils \
+            python3-jinja2 python3-glad
 
       - name: Install Rust Android target
         uses: dtolnay/rust-toolchain@stable
@@ -36,13 +49,23 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build & strip libmpvx_core.a for ${{ matrix.abi }}
+      - name: Cache Android static deps (FFmpeg, libass, FreeType, HarfBuzz, FriBidi)
+        uses: actions/cache@v4
+        with:
+          path: android-deps/${{ matrix.abi }}
+          key: android-deps-v1-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-deps.sh') }}
+
+      - name: Build static Android dependencies
         run: |
           NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
           if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
             NDK_HOME="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
           fi
-          echo "Using Android NDK: $NDK_HOME"
+          echo "NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          bash scripts/build-android-deps.sh "${{ matrix.abi }}" "$NDK_HOME" "$PWD/android-deps/${{ matrix.abi }}"
+
+      - name: Build & strip libmpvx_core.a for ${{ matrix.abi }}
+        run: |
           NDK_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export PATH="${NDK_BIN}:${PATH}"
 
@@ -51,7 +74,6 @@ jobs:
           CLANG="${NDK_BIN}/${{ matrix.ndk_triple }}-clang"
           AR="${NDK_BIN}/llvm-ar"
 
-          # Set both lowercase (cc-rs / ring) and uppercase (Cargo / cc-rs) env vars
           export "CC_${TARGET_LOWER}=${CLANG}"
           export "AR_${TARGET_LOWER}=${AR}"
           export "CC_${TARGET_UPPER}=${CLANG}"
@@ -67,14 +89,89 @@ jobs:
           "${NDK_BIN}/llvm-ranlib" "$LIB"
           echo "After strip:  $(ls -lh "$LIB")"
 
+      - name: Cross-compile full libmpv.so (with libmpvx_core baked in)
+        run: |
+          NDK_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PREFIX="$PWD/android-deps/${{ matrix.abi }}"
+
+          mkdir -p mpv/subprojects
+          git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+
+          cat > android-cross.txt <<EOF
+          [binaries]
+          c = '${NDK_BIN}/${{ matrix.ndk_triple }}-clang'
+          cpp = '${NDK_BIN}/${{ matrix.ndk_triple }}-clang++'
+          ar = '${NDK_BIN}/llvm-ar'
+          strip = '${NDK_BIN}/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-O2', '-fPIC', '-I${PREFIX}/include']
+          cpp_args = ['-O2', '-fPIC', '-I${PREFIX}/include']
+          c_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL']
+          cpp_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL']
+
+          [properties]
+          pkg_config_libdir = '${PREFIX}/lib/pkgconfig'
+          sys_root = '${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = '${{ matrix.cpu_family }}'
+          cpu = '${{ matrix.cpu }}'
+          endian = 'little'
+          EOF
+
+          export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
+          meson setup mpv/build mpv \
+            --cross-file android-cross.txt \
+            --buildtype=release \
+            -Dlibmpv=true \
+            -Dcplayer=false \
+            -Ddefault_library=shared \
+            --force-fallback-for=libplacebo \
+            -Dlibplacebo:default_library=static \
+            -Dlibplacebo:vulkan=disabled \
+            -Dlibplacebo:shaderc=disabled \
+            -Dlibplacebo:lcms=disabled \
+            -Dlibplacebo:demos=false \
+            -Dlibplacebo:tests=false \
+            -Dlibplacebo:opengl=enabled \
+            -Dandroid-media-ndk=enabled \
+            -Degl-android=enabled \
+            -Dopensles=enabled \
+            -Daaudio=enabled \
+            -Dplain-gl=enabled \
+            -Dlua=disabled \
+            -Djavascript=disabled \
+            -Diconv=disabled \
+            -Dvulkan=disabled \
+            -Dmpvx_libdir="$PWD/target/${{ matrix.rust_target }}/release-small"
+          ninja -C mpv/build
+
       - name: Package & verify mpvx-android-${{ matrix.abi }}.tar.gz
         run: |
+          NDK_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           STAGE="$PWD/dist/mpvx-android-${{ matrix.abi }}"
           mkdir -p "$STAGE/lib" "$STAGE/include/mpv"
+
+          # Stage single unversioned libmpv.so with SONAME=libmpv.so for Android System.loadLibrary("mpv")
+          REAL_SO="$(find mpv/build -maxdepth 1 -type f -name 'libmpv.so*' | head -n 1)"
+          test -n "$REAL_SO"
+          cp "$REAL_SO" "$STAGE/lib/libmpv.so"
+          patchelf --set-soname libmpv.so "$STAGE/lib/libmpv.so"
+          "${NDK_BIN}/llvm-strip" --strip-unneeded "$STAGE/lib/libmpv.so"
+          ls -lh "$STAGE/lib/libmpv.so"
+
+          # Also include libmpvx_core.a & headers for direct Rust FFI access
           cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"
           cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
           cp include/mpvx.h "$STAGE/include/"
+
           tar -czf "mpvx-android-${{ matrix.abi }}.tar.gz" -C "$STAGE" .
+          ls -lh "mpvx-android-${{ matrix.abi }}.tar.gz"
           bash ./scripts/verify-archive.sh "mpvx-android-${{ matrix.abi }}.tar.gz" config/expected-symbols.txt
 
       - name: Upload artifact
