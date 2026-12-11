@@ -21,6 +21,8 @@ static void default_ipc_dispatch(uint64_t client_id, const char *json_cmd, size_
     (void)mpvx_ipc_send_client(srv, client_id, ack, strlen(ack));
 }
 
+mpvx_ipc_server_t *mpv_ipc_rust_start(const char *socket_path);
+
 mpvx_ipc_server_t *mpv_ipc_rust_start(const char *socket_path)
 {
     if (!socket_path || mpvx_init(0) != MPVX_OK)

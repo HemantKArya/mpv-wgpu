@@ -49,11 +49,24 @@ jobs:
 
       - name: Verify exported symbols & package mpvx-ios-xcframework.zip
         run: |
-          # Verify all expected mpvx_* symbols exist in both device and simulator slices
-          for sym in $(grep -v '^#' config/expected-symbols.txt | grep -v '^$'); do
-            nm -gU target/aarch64-apple-ios/release-small/libmpvx_core.a | grep -qE "[[:space:]]_?${sym}$"
-            nm -gU "$PWD/dist/mpvx-ios/sim/libmpvx_core.a" | grep -qE "[[:space:]]_?${sym}$"
-          done
+          nm -gU target/aarch64-apple-ios/release-small/libmpvx_core.a > /tmp/ios_dev_syms.txt 2>/dev/null || true
+          nm -gU target/aarch64-apple-ios-sim/release-small/libmpvx_core.a > /tmp/ios_sim_arm64_syms.txt 2>/dev/null || true
+          nm -gU target/x86_64-apple-ios/release-small/libmpvx_core.a > /tmp/ios_sim_x64_syms.txt 2>/dev/null || true
+
+          MISSING=0
+          while IFS= read -r sym; do
+            [ -z "$sym" ] && continue
+            for f in /tmp/ios_dev_syms.txt /tmp/ios_sim_arm64_syms.txt /tmp/ios_sim_x64_syms.txt; do
+              if ! grep -qE "[[:space:]]_?${sym}$" "$f"; then
+                echo "[MISSING] $sym in $f"
+                MISSING=1
+              fi
+            done
+          done < <(tr -d '\r' < config/expected-symbols.txt | grep -v '^#' | grep -v '^$')
+
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
           echo "[OK] All expected mpvx_* FFI symbols exported in iOS device & simulator slices"
 
           mkdir -p "$PWD/dist/pkg/include/mpv"

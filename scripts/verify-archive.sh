@@ -64,7 +64,7 @@ else
         echo "  [MISSING SYMBOL] $sym"
         MISSING_SYMS=$((MISSING_SYMS + 1))
       fi
-    done < "$SYMBOLS_FILE"
+    done < <(tr -d "\r" < "$SYMBOLS_FILE")
     if [ "$MISSING_SYMS" -eq 0 ]; then
       echo "  [OK] All expected mpvx_* FFI symbols exported"
     else

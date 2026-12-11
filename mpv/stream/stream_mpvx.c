@@ -15,6 +15,11 @@ typedef struct mpvx_stream_priv {
     bool seekable;
 } mpvx_stream_priv_t;
 
+mpvx_stream_priv_t *mpvx_stream_bridge_open(const char *url, const char *spool_path, uint64_t spool_max_bytes);
+int64_t mpvx_stream_bridge_read(mpvx_stream_priv_t *priv, uint8_t *buf, size_t len);
+mpvx_status_t mpvx_stream_bridge_seek(mpvx_stream_priv_t *priv, uint64_t offset);
+void mpvx_stream_bridge_close(mpvx_stream_priv_t *priv);
+
 mpvx_stream_priv_t *mpvx_stream_bridge_open(const char *url, const char *spool_path, uint64_t spool_max_bytes)
 {
     if (!url) {

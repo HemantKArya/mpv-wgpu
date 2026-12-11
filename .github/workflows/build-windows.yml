@@ -18,24 +18,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSYS2 MinGW-w64 (MINGW64 matching x86_64-pc-windows-gnu)
+      - name: Setup MSYS2 MinGW-w64 (UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-libplacebo
-            mingw-w64-x86_64-libass
-            mingw-w64-x86_64-luajit
-            mingw-w64-x86_64-shaderc
-            mingw-w64-x86_64-lcms2
-            mingw-w64-x86_64-vulkan-headers
-            mingw-w64-x86_64-python-jinja
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libplacebo
+            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-luajit
             git
             zip
 
@@ -53,20 +49,20 @@ jobs:
           which cargo rustc gcc
           cargo build --profile release-small --target x86_64-pc-windows-gnu -p mpvx-core
 
-      - name: Ensure libplacebo >= 7.387.0 (subproject fallback if needed)
-        run: |
-          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
-            echo "System libplacebo < 7.387.0; cloning libplacebo subproject..."
-            mkdir -p mpv/subprojects
-            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
-          fi
-
       - name: Configure and compile mpv.exe + libmpv-2.dll
         run: |
+          EXTRA_MESON=""
+          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
+            echo "MSYS2 libplacebo < 7.387.0; cloning libplacebo subproject..."
+            mkdir -p mpv/subprojects
+            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+            EXTRA_MESON="--force-fallback-for=libplacebo"
+          fi
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dlibmpv=true \
             -Dcplayer=true \
+            $EXTRA_MESON \
             -Dmpvx_libdir="$(pwd)/target/x86_64-pc-windows-gnu/release-small"
           ninja -C mpv/build
 

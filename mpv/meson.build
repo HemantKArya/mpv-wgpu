@@ -28,7 +28,8 @@ libswresample = dependency('libswresample', version: '>= 4.12.100')
 libswscale = dependency('libswscale', version: '>= 7.5.100')
 
 libplacebo = dependency('libplacebo', version: '>=7.387.0',
-                default_options: ['default_library=static', 'demos=false'])
+                fallback: ['libplacebo', 'libplacebo'],
+                default_options: ['default_library=static', 'demos=false', 'tests=false'])
 
 libass = dependency('libass', version: '>= 0.12.2')
 

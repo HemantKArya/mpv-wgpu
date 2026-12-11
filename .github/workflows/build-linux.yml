@@ -45,20 +45,20 @@ jobs:
       - name: Build libmpvx_core.a (size-optimized)
         run: cargo build --profile release-small -p mpvx-core
 
-      - name: Ensure libplacebo >= 7.387.0 (subproject fallback if needed)
+      - name: Configure and compile mpv + libmpv
         run: |
+          EXTRA_MESON=""
           if ! pkg-config --atleast-version=7.387.0 libplacebo; then
             echo "System libplacebo < 7.387.0; cloning libplacebo subproject..."
             mkdir -p mpv/subprojects
             git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+            EXTRA_MESON="--force-fallback-for=libplacebo"
           fi
-
-      - name: Configure and compile mpv + libmpv
-        run: |
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dlibmpv=true \
             -Dcplayer=true \
+            $EXTRA_MESON \
             -Dmpvx_libdir="$PWD/target/release-small"
           ninja -C mpv/build
 
