@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile static iOS dependencies (freetype, fribidi, harfbuzz, libass, ffmpeg)
+# Cross-compile static iOS dependencies (freetype, fribidi, harfbuzz, libass, dav1d, uchardet, ffmpeg)
 # for building a complete, unified libmpv.a + libmpvx_core.a XCFramework.
 set -euo pipefail
 
@@ -7,7 +7,7 @@ SLICE="${1:?Usage: $0 <aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-apple-ios>
 PREFIX="$(mkdir -p "$2" && cd "$2" && pwd)"
 IOS_MIN="15.0"
 
-if [ -f "$PREFIX/.deps-complete-v1" ]; then
+if [ -f "$PREFIX/.deps-complete-v2" ]; then
   echo "[CACHE HIT] iOS deps already built in $PREFIX"
   exit 0
 fi
@@ -22,6 +22,7 @@ case "$SLICE" in
     MESON_CPU="arm64"
     MIN_FLAG="-mios-version-min=${IOS_MIN}"
     FF_EXTRA="--enable-neon"
+    DAV1D_ASM="true"
     ;;
   aarch64-apple-ios-sim)
     SDK_NAME="iphonesimulator"
@@ -32,6 +33,7 @@ case "$SLICE" in
     MESON_CPU="arm64"
     MIN_FLAG="-mios-simulator-version-min=${IOS_MIN}"
     FF_EXTRA="--enable-neon"
+    DAV1D_ASM="true"
     ;;
   x86_64-apple-ios)
     SDK_NAME="iphonesimulator"
@@ -42,6 +44,7 @@ case "$SLICE" in
     MESON_CPU="x86_64"
     MIN_FLAG="-mios-simulator-version-min=${IOS_MIN}"
     FF_EXTRA="--disable-x86asm"
+    DAV1D_ASM="false"
     ;;
   *)
     echo "Unsupported iOS slice: $SLICE" >&2
@@ -147,12 +150,37 @@ download_extract "https://github.com/libass/libass/releases/download/0.17.4/liba
   make install
 )
 
-# 5. FFmpeg 7.1.1 (static, VideoToolbox + AudioToolbox enabled)
+# 5. dav1d 1.5.1 (fast software AV1 decoder)
+download_extract "https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz" dav1d
+meson setup "$WORK/dav1d/build" "$WORK/dav1d" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false \
+  -Denable_asm="$DAV1D_ASM"
+ninja -C "$WORK/dav1d/build" -j "$NPROC" install
+
+# 6. uchardet 0.0.8 (subtitle encoding auto-detection)
+download_extract "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz" uchardet
+cmake -S "$WORK/uchardet" -B "$WORK/uchardet/build" -G Ninja \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
+  -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
+  -DCMAKE_C_COMPILER="$CLANG" \
+  -DCMAKE_CXX_COMPILER="$CLANGXX" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DBUILD_SHARED_LIBS=OFF -DBUILD_BINARY=OFF
+ninja -C "$WORK/uchardet/build" -j "$NPROC" install
+
+# 7. FFmpeg 7.1.1 (static, VideoToolbox + AudioToolbox + libdav1d enabled)
 download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
 (
   cd "$WORK/ffmpeg"
   ./configure \
     --prefix="$PREFIX" \
+    --pkg-config-flags="--static" \
     --enable-cross-compile \
     --target-os=darwin \
     --arch="$FF_ARCH" \
@@ -162,8 +190,8 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --ranlib="$RANLIB" \
     --strip="$STRIP" \
     --sysroot="$SDK_PATH" \
-    --extra-cflags="$COMMON_FLAGS" \
-    --extra-ldflags="$COMMON_FLAGS" \
+    --extra-cflags="$COMMON_FLAGS -I${PREFIX}/include" \
+    --extra-ldflags="$COMMON_FLAGS -L${PREFIX}/lib" \
     --enable-static \
     --disable-shared \
     --enable-pic \
@@ -179,11 +207,12 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --enable-bzlib \
     --enable-videotoolbox \
     --enable-audiotoolbox \
+    --enable-libdav1d \
     $FF_EXTRA
   make -j "$NPROC"
   make install
 )
 
-touch "$PREFIX/.deps-complete-v1"
+touch "$PREFIX/.deps-complete-v2"
 echo "[OK] iOS static deps installed to $PREFIX"
 ls -lh "$PREFIX/lib/"*.a

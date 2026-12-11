@@ -20,7 +20,7 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1
           export HOMEBREW_NO_INSTALL_UPGRADE=1
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install meson ninja pkgconf || true
+          brew install meson ninja pkgconf cmake || true
           python3 -m pip install --user --break-system-packages jinja2 glad2 || true
 
       - name: Install Rust iOS targets
@@ -36,7 +36,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios-deps
-          key: ios-deps-v1-${{ hashFiles('scripts/build-ios-deps.sh') }}
+          key: ios-deps-v2-${{ hashFiles('scripts/build-ios-deps.sh') }}
 
       - name: Build static iOS dependencies for all 3 slices
         run: |

@@ -68,7 +68,7 @@ jobs:
               grep -rl "no_autobump!" "$CORE_REPO/Formula" | xargs sed -i '' '/no_autobump!/d' || true
           fi
 
-          PKGS=(meson ninja pkgconf ffmpeg libass luajit molten-vk vulkan-headers shaderc little-cms2)
+          PKGS=(meson ninja pkgconf ffmpeg libass luajit molten-vk vulkan-loader vulkan-headers shaderc little-cms2 uchardet mujs libarchive rubberband zimg libbluray libdvdnav libdvdread)
           if [ "${{ matrix.arch }}" = "arm64" ]; then
             PKGS+=(libplacebo)
           fi

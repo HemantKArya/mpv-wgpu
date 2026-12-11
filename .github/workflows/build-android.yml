@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config patchelf curl xz-utils \
+            meson ninja-build pkg-config cmake patchelf curl xz-utils \
             python3-jinja2 python3-glad
 
       - name: Install Rust Android target
@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android-deps/${{ matrix.abi }}
-          key: android-deps-v1-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-deps.sh') }}
+          key: android-deps-v2-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-deps.sh') }}
 
       - name: Build static Android dependencies
         run: |

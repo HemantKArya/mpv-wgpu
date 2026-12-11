@@ -42,7 +42,10 @@ jobs:
             libwayland-dev wayland-protocols libx11-dev libxext-dev \
             libxrandr-dev libxss-dev libpulse-dev libasound2-dev \
             libpipewire-0.3-dev zlib1g-dev liblcms2-dev \
-            glslang-dev spirv-headers python3-jinja2 python3-glad
+            glslang-dev spirv-headers python3-jinja2 python3-glad \
+            libuchardet-dev libmujs-dev libarchive-dev librubberband-dev \
+            libzimg-dev libbluray-dev libdvdnav-dev libdvdread-dev \
+            libxpresent-dev libxfixes-dev libxkbcommon-dev
 
       - name: Build & strip libmpvx_core.a (size-optimized)
         run: |

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile static Android dependencies (freetype, fribidi, harfbuzz, libass, ffmpeg)
+# Cross-compile static Android dependencies (freetype, fribidi, harfbuzz, libass, dav1d, uchardet, ffmpeg)
 # for building a complete, self-contained libmpv.so with libmpvx_core.a baked in.
 set -euo pipefail
 
@@ -7,7 +7,7 @@ ABI="${1:?Usage: $0 <arm64-v8a|armeabi-v7a|x86_64> <ndk_home> <prefix_dir>}"
 NDK_HOME="${2:?Missing NDK_HOME}"
 PREFIX="$(mkdir -p "$3" && cd "$3" && pwd)"
 
-if [ -f "$PREFIX/.deps-complete-v1" ]; then
+if [ -f "$PREFIX/.deps-complete-v2" ]; then
   echo "[CACHE HIT] Android deps already built in $PREFIX"
   exit 0
 fi
@@ -24,6 +24,7 @@ case "$ABI" in
     MESON_CPU="aarch64"
     EXTRA_CFLAGS="-O2 -fPIC"
     FF_EXTRA="--enable-neon"
+    DAV1D_ASM="true"
     ;;
   armeabi-v7a)
     NDK_TRIPLE="armv7a-linux-androideabi${API_LEVEL}"
@@ -33,6 +34,7 @@ case "$ABI" in
     MESON_CPU="armv7-a"
     EXTRA_CFLAGS="-O2 -fPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon"
     FF_EXTRA="--enable-neon --enable-thumb"
+    DAV1D_ASM="true"
     ;;
   x86_64)
     NDK_TRIPLE="x86_64-linux-android${API_LEVEL}"
@@ -42,6 +44,7 @@ case "$ABI" in
     MESON_CPU="x86_64"
     EXTRA_CFLAGS="-O2 -fPIC"
     FF_EXTRA="--disable-x86asm"
+    DAV1D_ASM="false"
     ;;
   *)
     echo "Unsupported ABI: $ABI" >&2
@@ -140,12 +143,34 @@ download_extract "https://github.com/libass/libass/releases/download/0.17.4/liba
   make install
 )
 
-# 5. FFmpeg 7.1.1 (static, PIC, MediaCodec + JNI enabled)
+# 5. dav1d 1.5.1 (fast software AV1 decoder)
+download_extract "https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz" dav1d
+meson setup "$WORK/dav1d/build" "$WORK/dav1d" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false \
+  -Denable_asm="$DAV1D_ASM"
+ninja -C "$WORK/dav1d/build" -j "$NPROC" install
+
+# 6. uchardet 0.0.8 (subtitle encoding auto-detection)
+download_extract "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz" uchardet
+cmake -S "$WORK/uchardet" -B "$WORK/uchardet/build" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="$ABI" \
+  -DANDROID_PLATFORM="android-${API_LEVEL}" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DBUILD_SHARED_LIBS=OFF -DBUILD_BINARY=OFF
+ninja -C "$WORK/uchardet/build" -j "$NPROC" install
+
+# 7. FFmpeg 7.1.1 (static, PIC, MediaCodec + JNI + libdav1d enabled)
 download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
 (
   cd "$WORK/ffmpeg"
   ./configure \
     --prefix="$PREFIX" \
+    --pkg-config-flags="--static" \
     --enable-cross-compile \
     --target-os=android \
     --arch="$FF_ARCH" \
@@ -155,7 +180,8 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --ranlib="$RANLIB" \
     --strip="$STRIP" \
     --nm="$NM" \
-    --extra-cflags="$EXTRA_CFLAGS" \
+    --extra-cflags="$EXTRA_CFLAGS -I${PREFIX}/include" \
+    --extra-ldflags="-L${PREFIX}/lib" \
     --enable-static \
     --disable-shared \
     --enable-pic \
@@ -168,11 +194,12 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --enable-zlib \
     --enable-jni \
     --enable-mediacodec \
+    --enable-libdav1d \
     $FF_EXTRA
   make -j "$NPROC"
   make install
 )
 
-touch "$PREFIX/.deps-complete-v1"
+touch "$PREFIX/.deps-complete-v2"
 echo "[OK] Android static deps installed to $PREFIX"
 ls -lh "$PREFIX/lib/"*.a
