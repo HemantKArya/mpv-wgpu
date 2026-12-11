@@ -220,6 +220,11 @@ opts.add_cmake_defines({
     'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
     'BUILD_SHARED_LIBS': 'OFF',
     'BUILD_TESTING': 'OFF',
+    'JPEGXL_ENABLE_TOOLS': 'OFF',
+    'JPEGXL_ENABLE_BENCHMARK': 'OFF',
+    'JPEGXL_ENABLE_EXAMPLES': 'OFF',
+    'JPEGXL_ENABLE_MANPAGES': 'OFF',
+    'JPEGXL_ENABLE_DOXYGEN': 'OFF',
 })
 libjxl_proj = cmake.subproject('libjxl-cmake', options: opts)
 libjxl_dep = declare_dependency(dependencies: [
@@ -376,7 +381,18 @@ meson setup build `
     -Dx11=disabled `
     -Dmpvx_libdir="$RustLibDir"
 
-ninja -C build
+$pyTarget = @'
+import json, os, subprocess
+ts = json.loads(subprocess.check_output(["meson", "introspect", "build", "--targets"]))
+for t in ts:
+    if t.get("name") == "mpv" and t.get("type") == "shared library":
+        print(os.path.basename(t["filename"][0]))
+        break
+'@
+$DllTarget = (python -c $pyTarget).Trim()
+if (-not $DllTarget) { throw "Could not find libmpv shared library target in meson introspect output" }
+Write-Host "Building Ninja targets: mpv.exe mpv.com $DllTarget"
+ninja -C build mpv.exe mpv.com $DllTarget
 Copy-Item .\build\subprojects\vulkan-loader\vulkan.dll .\build\vulkan-1.dll -Force
 Copy-Item .\etc\mpv-*.bat .\build\ -Force
 .\build\mpv.com --version --no-config
