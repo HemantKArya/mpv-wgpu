@@ -1,4 +1,4 @@
-name: Build Windows (mpv + libmpv + mpvx)
+name: Build Windows (single-binary mpv + libmpv + mpvx)
 
 on:
   workflow_call:
@@ -20,18 +20,24 @@ jobs:
             msystem: UCRT64
             pkg_prefix: mingw-w64-ucrt-x86_64
             compiler_pkg: mingw-w64-ucrt-x86_64-gcc
+            asm_pkg: mingw-w64-ucrt-x86_64-nasm
             rust_pkg: ""
             rust_target: x86_64-pc-windows-gnu
             dlltool_arch: i386:x86-64
+            static_c_link: "-static-libgcc -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
+            static_cpp_link: "-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
             use_msys_rust: false
           - arch: arm64
             runner: windows-11-arm
             msystem: CLANGARM64
             pkg_prefix: mingw-w64-clang-aarch64
             compiler_pkg: mingw-w64-clang-aarch64-clang
+            asm_pkg: ""
             rust_pkg: mingw-w64-clang-aarch64-rust
             rust_target: ""
             dlltool_arch: arm64
+            static_c_link: "-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
+            static_cpp_link: "-static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
             use_msys_rust: true
     defaults:
       run:
@@ -47,14 +53,15 @@ jobs:
           update: true
           install: >-
             ${{ matrix.compiler_pkg }}
+            ${{ matrix.asm_pkg }}
             ${{ matrix.rust_pkg }}
             ${{ matrix.pkg_prefix }}-meson
             ${{ matrix.pkg_prefix }}-ninja
             ${{ matrix.pkg_prefix }}-pkgconf
-            ${{ matrix.pkg_prefix }}-ffmpeg
-            ${{ matrix.pkg_prefix }}-libplacebo
-            ${{ matrix.pkg_prefix }}-libass
-            ${{ matrix.pkg_prefix }}-luajit
+            ${{ matrix.pkg_prefix }}-python-jinja
+            ${{ matrix.pkg_prefix }}-python-glad
+            make
+            curl
             git
             zip
 
@@ -67,6 +74,16 @@ jobs:
       - name: Cache Cargo dependencies
         if: ${{ !matrix.use_msys_rust }}
         uses: Swatinem/rust-cache@v2
+
+      - name: Cache Windows static deps (FFmpeg, libass, Lua 5.2, FreeType, HarfBuzz, FriBidi, zlib)
+        uses: actions/cache@v4
+        with:
+          path: win-deps/${{ matrix.arch }}
+          key: win-deps-v1-${{ matrix.arch }}-${{ hashFiles('scripts/build-windows-deps.sh') }}
+
+      - name: Build static Windows dependencies
+        run: |
+          bash scripts/build-windows-deps.sh "${{ matrix.arch }}" "$PWD/win-deps/${{ matrix.arch }}"
 
       - name: Build & strip libmpvx_core.a
         run: |
@@ -84,65 +101,87 @@ jobs:
             llvm-strip --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd "$LIB" 2>/dev/null || true
           ls -lh "$LIB"
 
-      - name: Configure and compile mpv.exe + libmpv-2.dll
+      - name: Configure and compile single-binary mpv.exe + libmpv-2.dll
         run: |
+          PREFIX="$PWD/win-deps/${{ matrix.arch }}"
           if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
             RUST_LIBDIR="$(pwd)/target/${{ matrix.rust_target }}/release-small"
           else
             RUST_LIBDIR="$(pwd)/target/release-small"
           fi
-          EXTRA_MESON=""
-          if ! pkg-config --atleast-version=7.387.0 libplacebo; then
-            echo "MSYS2 libplacebo < 7.387.0; cloning libplacebo subproject..."
-            mkdir -p mpv/subprojects
-            git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
-            EXTRA_MESON="--force-fallback-for=libplacebo"
-          fi
+
+          mkdir -p mpv/subprojects
+          git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
+
+          # Isolate pkg-config to our static PREFIX so Meson never picks up dynamic MSYS2 DLLs
+          export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
           meson setup mpv/build mpv \
             --buildtype=release \
             -Dlibmpv=true \
             -Dcplayer=true \
-            $EXTRA_MESON \
+            --force-fallback-for=libplacebo \
+            -Dlibplacebo:default_library=static \
+            -Dlibplacebo:vulkan=disabled \
+            -Dlibplacebo:shaderc=disabled \
+            -Dlibplacebo:lcms=disabled \
+            -Dlibplacebo:demos=false \
+            -Dlibplacebo:tests=false \
+            -Dlibplacebo:d3d11=enabled \
+            -Dlibplacebo:opengl=enabled \
+            -Dlua=lua52 \
+            -Djavascript=disabled \
+            -Dvulkan=disabled \
+            -Dlcms2=disabled \
+            -Duchardet=disabled \
+            -Dlibarchive=disabled \
+            -Drubberband=disabled \
+            -Dzimg=disabled \
+            -Diconv=disabled \
+            -Dd3d11=enabled \
+            -Dgl-win32=enabled \
+            -Dwasapi=enabled \
+            -Dc_args="-I${PREFIX}/include" \
+            -Dcpp_args="-I${PREFIX}/include" \
+            -Dc_link_args="-L${PREFIX}/lib ${{ matrix.static_c_link }}" \
+            -Dcpp_link_args="-L${PREFIX}/lib ${{ matrix.static_cpp_link }}" \
             -Dmpvx_libdir="$RUST_LIBDIR"
           ninja -C mpv/build
 
-      - name: Package self-contained player and SDK archives (with MSVC .lib/.def)
+      - name: Package single-binary player and SDK archives (with MSVC .lib/.def)
         run: |
           WS="$(cygpath -u "$GITHUB_WORKSPACE")"
           PLAYER_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}"
           SDK_STAGE="$WS/dist/mpvx-windows-${{ matrix.arch }}-sdk"
           mkdir -p "$PLAYER_STAGE" "$SDK_STAGE/bin" "$SDK_STAGE/lib" "$SDK_STAGE/include/mpv"
 
-          if [ "${{ matrix.use_msys_rust }}" != "true" ]; then
-            RUST_LIBDIR="target/${{ matrix.rust_target }}/release-small"
-          else
-            RUST_LIBDIR="target/release-small"
-          fi
-
-          bundle_msys_dlls() {
+          bundle_remaining_msys_dlls() {
             local bin="$1" dest="$2"
             ldd "$bin" | awk '{print $3}' | grep -i "^${MINGW_PREFIX}/bin/.*\.dll$" | sort -u | while read -r dll; do
               [ -f "$dll" ] && cp -u "$dll" "$dest/"
             done
           }
 
-          # Self-contained player archive (mpv.exe + mpv.com + all required MSYS2 runtime DLLs)
+          # 1. Single-binary player archive (mpv.exe + mpv.com)
           cp mpv/build/mpv.exe "$PLAYER_STAGE/"
           [ -f mpv/build/mpv.com ] && cp mpv/build/mpv.com "$PLAYER_STAGE/"
           strip --strip-unneeded "$PLAYER_STAGE/mpv.exe" 2>/dev/null || llvm-strip --strip-unneeded "$PLAYER_STAGE/mpv.exe" 2>/dev/null || true
-          bundle_msys_dlls mpv/build/mpv.exe "$PLAYER_STAGE"
+          bundle_remaining_msys_dlls mpv/build/mpv.exe "$PLAYER_STAGE"
           test -s "$PLAYER_STAGE/mpv.exe"
-          echo "Bundled $(ls -1 "$PLAYER_STAGE"/*.dll 2>/dev/null | wc -l) runtime DLLs for Windows ${{ matrix.arch }} player"
+          echo "=== Player archive contents ==="
+          ls -lh "$PLAYER_STAGE"
           (cd "$PLAYER_STAGE" && zip -q -r "$WS/mpvx-windows-${{ matrix.arch }}.zip" .)
+          ls -lh "$WS/mpvx-windows-${{ matrix.arch }}.zip"
 
-          # Self-contained Library / SDK archive (libmpv DLL + runtime DLLs + MinGW .dll.a + MSVC .lib/.def + libmpvx_core + headers)
+          # 2. Single-DLL SDK archive (libmpv-2.dll + MinGW .dll.a + MSVC .lib/.def + headers)
           MPV_DLL_NAME=""
           for f in mpv/build/libmpv*.dll; do
             if [ -f "$f" ]; then
               MPV_DLL_NAME="$(basename "$f")"
               cp "$f" "$SDK_STAGE/bin/"
               strip --strip-unneeded "$SDK_STAGE/bin/$MPV_DLL_NAME" 2>/dev/null || llvm-strip --strip-unneeded "$SDK_STAGE/bin/$MPV_DLL_NAME" 2>/dev/null || true
-              bundle_msys_dlls "$f" "$SDK_STAGE/bin"
+              bundle_remaining_msys_dlls "$f" "$SDK_STAGE/bin"
             fi
           done
           for f in mpv/build/libmpv*.a; do
@@ -158,13 +197,14 @@ jobs:
             elif command -v dlltool >/dev/null 2>&1; then
               dlltool -d "$SDK_STAGE/lib/libmpv.def" -l "$SDK_STAGE/lib/libmpv.lib" -D "$MPV_DLL_NAME"
             fi
-            ls -lh "$SDK_STAGE/lib/libmpv.def" "$SDK_STAGE/lib/libmpv.lib" || true
           fi
 
-          cp "$RUST_LIBDIR/libmpvx_core.a" "$SDK_STAGE/lib/"
           cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
           cp include/mpvx.h "$SDK_STAGE/include/"
+          echo "=== SDK bin/ and lib/ contents ==="
+          ls -lh "$SDK_STAGE/bin" "$SDK_STAGE/lib"
           (cd "$SDK_STAGE" && zip -q -r "$WS/mpvx-windows-${{ matrix.arch }}-sdk.zip" .)
+          ls -lh "$WS/mpvx-windows-${{ matrix.arch }}-sdk.zip"
 
       - name: Upload player archive
         uses: actions/upload-artifact@v4
