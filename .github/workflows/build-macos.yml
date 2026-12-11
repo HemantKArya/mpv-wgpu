@@ -51,19 +51,22 @@ jobs:
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           export HOMEBREW_NO_INSTALL_CLEANUP=1
 
+          # Unlink preinstalled conflicting pkg-config@0.29.2 / python symlinks on Intel runners
+          find /usr/local/bin -lname '*/Library/Frameworks/Python.framework/*' -delete 2>/dev/null || true
+          brew unlink pkg-config@0.29.2 2>/dev/null || true
+          brew unlink pkg-config 2>/dev/null || true
+
           if [ -n "${{ matrix.homebrew_commit }}" ]; then
             export HOMEBREW_NO_INSTALL_FROM_API=1
             CORE_REPO="$(brew --repo homebrew/core)"
             if [ ! -d "$CORE_REPO/.git" ]; then
-              mkdir -p "$(dirname "$CORE_REPO")"
-              git init "$CORE_REPO"
-              git -C "$CORE_REPO" remote add origin https://github.com/Homebrew/homebrew-core.git
+              brew tap homebrew/core
             fi
             git -C "$CORE_REPO" fetch --depth=1 origin "${{ matrix.homebrew_commit }}"
             git -C "$CORE_REPO" checkout --force FETCH_HEAD
           fi
 
-          PKGS=(ffmpeg libass luajit meson ninja pkgconf molten-vk vulkan-headers shaderc little-cms2)
+          PKGS=(meson ninja pkgconf ffmpeg libass luajit molten-vk vulkan-headers shaderc little-cms2)
           if [ "${{ matrix.arch }}" = "arm64" ]; then
             PKGS+=(libplacebo)
           fi
@@ -76,9 +79,10 @@ jobs:
           done
           if [ "${#TO_INSTALL[@]}" -gt 0 ]; then
             echo "Installing missing Homebrew packages: ${TO_INSTALL[*]}"
-            brew install --overwrite "${TO_INSTALL[@]}" || true
+            brew install --overwrite "${TO_INSTALL[@]}"
           fi
-          brew link --overwrite --force pkgconf python@3.13 2>/dev/null || true
+          brew link --overwrite --force pkgconf meson ninja python@3.13 2>/dev/null || true
+          which meson ninja pkg-config
 
       - name: Build libmpvx_core.a
         run: cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
