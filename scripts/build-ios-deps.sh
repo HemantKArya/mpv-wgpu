@@ -84,7 +84,6 @@ buildtype = 'release'
 
 [properties]
 pkg_config_libdir = '${PREFIX}/lib/pkgconfig'
-sys_root = '${SDK_PATH}'
 
 [host_machine]
 system = 'darwin'

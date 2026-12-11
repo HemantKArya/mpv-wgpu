@@ -113,7 +113,6 @@ jobs:
 
           [properties]
           pkg_config_libdir = '${prefix}/lib/pkgconfig'
-          sys_root = '${sdk_path}'
 
           [host_machine]
           system = 'darwin'

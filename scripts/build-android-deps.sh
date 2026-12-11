@@ -77,7 +77,6 @@ buildtype = 'release'
 
 [properties]
 pkg_config_libdir = '${PREFIX}/lib/pkgconfig'
-sys_root = '${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot'
 
 [host_machine]
 system = 'android'
