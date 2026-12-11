@@ -140,7 +140,8 @@ jobs:
               -Dlibplacebo:opengl=enabled \
               -Daudiounit=enabled \
               -Dios-gl=enabled \
-              -Dvideotoolbox-gl=enabled \
+              -Dvideotoolbox-gl=disabled \
+              -Dgl-cocoa=disabled \
               -Dplain-gl=enabled \
               -Dcocoa=disabled \
               -Dswift-build=disabled \
