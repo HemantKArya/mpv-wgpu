@@ -119,7 +119,7 @@ download_extract "https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/
 meson setup "$WORK/harfbuzz/build" "$WORK/harfbuzz" \
   --cross-file "$CROSS_FILE" \
   --prefix="$PREFIX" \
-  -Dtests=disabled -Ddocs=disabled -Dbenchmarks=disabled \
+  -Dtests=disabled -Ddocs=disabled -Dbenchmark=disabled \
   -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dicu=disabled \
   -Dgraphite2=disabled -Dutilities=disabled -Dfreetype=enabled
 ninja -C "$WORK/harfbuzz/build" -j "$NPROC" install
