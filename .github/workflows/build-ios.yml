@@ -19,6 +19,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          components: llvm-tools
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -49,17 +50,30 @@ jobs:
 
       - name: Verify exported symbols & package mpvx-ios-xcframework.zip
         run: |
+          RUST_LLVM_NM=""
+          if command -v rustc >/dev/null 2>&1; then
+            SYSROOT="$(rustc --print sysroot)"
+            HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+            if [ -x "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm" ]; then
+              RUST_LLVM_NM="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm"
+            fi
+          fi
+          echo "Using symbol inspector: ${RUST_LLVM_NM:-xcrun nm-classic / nm}"
+
           dump_syms() {
             local lib="$1" out="$2"
-            xcrun nm -gU "$lib" > "$out" 2>/dev/null || true
+            : > "$out"
+            if [ -n "$RUST_LLVM_NM" ]; then
+              "$RUST_LLVM_NM" -g --defined-only "$lib" > "$out" 2>/dev/null || true
+            fi
+            if [ ! -s "$out" ] && xcrun --find nm-classic >/dev/null 2>&1; then
+              xcrun nm-classic -gU "$lib" > "$out" 2>/dev/null || true
+            fi
             if [ ! -s "$out" ]; then
-              nm -gU "$lib" > "$out" 2>/dev/null || true
+              xcrun nm -gU "$lib" > "$out" 2>/dev/null || true
             fi
             if [ ! -s "$out" ]; then
               nm -g --defined-only "$lib" > "$out" 2>/dev/null || true
-            fi
-            if [ ! -s "$out" ]; then
-              xcrun nm -g "$lib" 2>/dev/null | grep -E " [TDBSR] " > "$out" || true
             fi
           }
 

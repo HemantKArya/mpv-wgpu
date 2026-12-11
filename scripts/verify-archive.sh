@@ -55,13 +55,28 @@ if [ -z "$STATIC_LIB" ]; then
   ERRORS=$((ERRORS + 1))
 else
   echo "  [OK] Found $(basename "$STATIC_LIB") ($(du -h "$STATIC_LIB" | cut -f1))"
-  if command -v nm >/dev/null 2>&1 && [[ "$STATIC_LIB" == *.a ]]; then
+  if [[ "$STATIC_LIB" == *.a ]]; then
+    RUST_LLVM_NM=""
+    if command -v rustc >/dev/null 2>&1; then
+      SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
+      HOST_TRIPLE="$(rustc -vV 2>/dev/null | awk '/^host:/ {print $2}')"
+      if [ -n "$SYSROOT" ] && [ -n "$HOST_TRIPLE" ] && [ -x "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm" ]; then
+        RUST_LLVM_NM="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm"
+      fi
+    fi
+
     SYM_DUMP=""
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-      SYM_DUMP="$(xcrun nm -gU "$STATIC_LIB" 2>/dev/null || true)"
+    if [ -n "$RUST_LLVM_NM" ]; then
+      SYM_DUMP="$("$RUST_LLVM_NM" -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
+    fi
+    if [ -z "$SYM_DUMP" ] && [[ "$(uname -s)" == "Darwin" ]]; then
+      if xcrun --find nm-classic >/dev/null 2>&1; then
+        SYM_DUMP="$(xcrun nm-classic -gU "$STATIC_LIB" 2>/dev/null || true)"
+      fi
+      [ -z "$SYM_DUMP" ] && SYM_DUMP="$(xcrun nm -gU "$STATIC_LIB" 2>/dev/null || true)"
       [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -gU "$STATIC_LIB" 2>/dev/null || true)"
-      [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
-    else
+    fi
+    if [ -z "$SYM_DUMP" ] && command -v nm >/dev/null 2>&1; then
       SYM_DUMP="$(nm -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
       [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -gU "$STATIC_LIB" 2>/dev/null || true)"
     fi
