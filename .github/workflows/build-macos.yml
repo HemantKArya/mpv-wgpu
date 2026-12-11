@@ -18,9 +18,11 @@ jobs:
           - arch: arm64
             runner: macos-15
             rust_target: aarch64-apple-darwin
+            homebrew_commit: ""
           - arch: x86_64
             runner: macos-15-intel
             rust_target: x86_64-apple-darwin
+            homebrew_commit: "956fbd2598f7b0bc3c7ef72edaa622e19415f6c9"
 
     steps:
       - uses: actions/checkout@v4
@@ -34,20 +36,32 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache Homebrew downloads
+      - name: Cache Homebrew bottles
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-${{ matrix.runner }}-${{ matrix.arch }}-v1
+          key: brew-${{ matrix.runner }}-${{ matrix.arch }}-${{ matrix.homebrew_commit || 'latest' }}
           restore-keys: |
             brew-${{ matrix.runner }}-${{ matrix.arch }}-
 
-      - name: Install Homebrew dependencies (without upgrading preinstalled deps)
+      - name: Install Homebrew dependencies (pinned Intel bottle commit on x86_64)
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1
           export HOMEBREW_NO_INSTALL_UPGRADE=1
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+          if [ -n "${{ matrix.homebrew_commit }}" ]; then
+            export HOMEBREW_NO_INSTALL_FROM_API=1
+            CORE_REPO="$(brew --repo homebrew/core)"
+            if [ ! -d "$CORE_REPO/.git" ]; then
+              mkdir -p "$(dirname "$CORE_REPO")"
+              git init "$CORE_REPO"
+              git -C "$CORE_REPO" remote add origin https://github.com/Homebrew/homebrew-core.git
+            fi
+            git -C "$CORE_REPO" fetch --depth=1 origin "${{ matrix.homebrew_commit }}"
+            git -C "$CORE_REPO" checkout --force FETCH_HEAD
+          fi
 
           PKGS=(ffmpeg libass luajit meson ninja pkgconf molten-vk vulkan-headers shaderc little-cms2)
           if [ "${{ matrix.arch }}" = "arm64" ]; then
