@@ -67,7 +67,10 @@ jobs:
           STAGE="$PWD/dist/mpvx-linux-${{ matrix.arch }}"
           mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
           cp mpv/build/mpv "$STAGE/bin/mpv"
-          cp -P mpv/build/libmpv.so* "$STAGE/lib/"
+          for f in mpv/build/libmpv.so*; do
+            [ -d "$f" ] && continue
+            cp -P "$f" "$STAGE/lib/"
+          done
           cp target/release-small/libmpvx_core.a "$STAGE/lib/"
           cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
           cp include/mpvx.h "$STAGE/include/"

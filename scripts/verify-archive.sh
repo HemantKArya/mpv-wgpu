@@ -56,11 +56,19 @@ if [ -z "$STATIC_LIB" ]; then
 else
   echo "  [OK] Found $(basename "$STATIC_LIB") ($(du -h "$STATIC_LIB" | cut -f1))"
   if command -v nm >/dev/null 2>&1 && [[ "$STATIC_LIB" == *.a ]]; then
-    SYM_DUMP="$(nm -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
+    SYM_DUMP=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      SYM_DUMP="$(xcrun nm -gU "$STATIC_LIB" 2>/dev/null || true)"
+      [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -gU "$STATIC_LIB" 2>/dev/null || true)"
+      [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
+    else
+      SYM_DUMP="$(nm -g --defined-only "$STATIC_LIB" 2>/dev/null || true)"
+      [ -z "$SYM_DUMP" ] && SYM_DUMP="$(nm -gU "$STATIC_LIB" 2>/dev/null || true)"
+    fi
     MISSING_SYMS=0
     while IFS= read -r sym; do
       [[ -z "$sym" || "$sym" == \#* ]] && continue
-      if ! grep -Eq "[[:space:]]_?${sym}$" <<< "$SYM_DUMP"; then
+      if ! grep -Eq "(^|[[:space:]])_?${sym}([[:space:]]|$)" <<< "$SYM_DUMP"; then
         echo "  [MISSING SYMBOL] $sym"
         MISSING_SYMS=$((MISSING_SYMS + 1))
       fi

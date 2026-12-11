@@ -72,8 +72,12 @@ jobs:
           STAGE="$WS/dist/mpvx-windows-x86_64"
           mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include/mpv"
           cp mpv/build/mpv.exe "$STAGE/bin/"
-          cp mpv/build/libmpv*.dll "$STAGE/bin/" || true
-          cp mpv/build/libmpv*.a "$STAGE/lib/" || true
+          for f in mpv/build/libmpv*.dll; do
+            [ -f "$f" ] && cp "$f" "$STAGE/bin/"
+          done
+          for f in mpv/build/libmpv*.a; do
+            [ -f "$f" ] && cp "$f" "$STAGE/lib/"
+          done
           cp target/x86_64-pc-windows-gnu/release-small/libmpvx_core.a "$STAGE/lib/"
           cp mpv/include/mpv/*.h "$STAGE/include/mpv/"
           cp include/mpvx.h "$STAGE/include/"

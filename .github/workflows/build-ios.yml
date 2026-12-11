@@ -49,15 +49,29 @@ jobs:
 
       - name: Verify exported symbols & package mpvx-ios-xcframework.zip
         run: |
-          nm -gU target/aarch64-apple-ios/release-small/libmpvx_core.a > /tmp/ios_dev_syms.txt 2>/dev/null || true
-          nm -gU target/aarch64-apple-ios-sim/release-small/libmpvx_core.a > /tmp/ios_sim_arm64_syms.txt 2>/dev/null || true
-          nm -gU target/x86_64-apple-ios/release-small/libmpvx_core.a > /tmp/ios_sim_x64_syms.txt 2>/dev/null || true
+          dump_syms() {
+            local lib="$1" out="$2"
+            xcrun nm -gU "$lib" > "$out" 2>/dev/null || true
+            if [ ! -s "$out" ]; then
+              nm -gU "$lib" > "$out" 2>/dev/null || true
+            fi
+            if [ ! -s "$out" ]; then
+              nm -g --defined-only "$lib" > "$out" 2>/dev/null || true
+            fi
+            if [ ! -s "$out" ]; then
+              xcrun nm -g "$lib" 2>/dev/null | grep -E " [TDBSR] " > "$out" || true
+            fi
+          }
+
+          dump_syms target/aarch64-apple-ios/release-small/libmpvx_core.a /tmp/ios_dev_syms.txt
+          dump_syms target/aarch64-apple-ios-sim/release-small/libmpvx_core.a /tmp/ios_sim_arm64_syms.txt
+          dump_syms target/x86_64-apple-ios/release-small/libmpvx_core.a /tmp/ios_sim_x64_syms.txt
 
           MISSING=0
           while IFS= read -r sym; do
             [ -z "$sym" ] && continue
             for f in /tmp/ios_dev_syms.txt /tmp/ios_sim_arm64_syms.txt /tmp/ios_sim_x64_syms.txt; do
-              if ! grep -qE "[[:space:]]_?${sym}$" "$f"; then
+              if ! grep -qE "(^|[[:space:]])_?${sym}([[:space:]]|$)" "$f"; then
                 echo "[MISSING] $sym in $f"
                 MISSING=1
               fi
@@ -65,6 +79,11 @@ jobs:
           done < <(tr -d '\r' < config/expected-symbols.txt | grep -v '^#' | grep -v '^$')
 
           if [ "$MISSING" -ne 0 ]; then
+            echo "=== Diagnostic info ==="
+            which nm || true
+            xcrun --find nm || true
+            wc -l /tmp/ios_dev_syms.txt /tmp/ios_sim_arm64_syms.txt /tmp/ios_sim_x64_syms.txt || true
+            grep -E "mpvx_" /tmp/ios_dev_syms.txt | head -n 20 || true
             exit 1
           fi
           echo "[OK] All expected mpvx_* FFI symbols exported in iOS device & simulator slices"
