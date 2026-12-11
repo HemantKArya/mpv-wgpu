@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Full-feature static single-binary Windows mpv + libmpv + mpvx build
-# running inside official mpv's FFmpeg-Builds container:
-#   ghcr.io/ffmpeg-builds/ffmpeg-builds/{win64,winarm64}-gpl:latest
+# running inside official mpv's FFmpeg-Builds containers:
+#   ghcr.io/ffmpeg-builds/ffmpeg-builds/{win64,winarm64}-{gpl,lgpl}:latest
 #
 # Preserves 100% of official mpv's Windows features (Vulkan, D3D11 libplacebo,
 # shaderc, spirv-cross, dav1d/AV1, lcms2, LuaJIT, mujs, libarchive, libbluray,
-# libcurl, dvdnav, dvda, rubberband, uchardet, vapoursynth, win32-smtc, zimg,
-# sdl2, sixel, iconv) with libmpvx_core.a statically baked into a single
-# monolithic mpv.exe and libmpv-2.dll (0 loose DLLs).
+# libcurl, uchardet, vapoursynth, win32-smtc, zimg, sdl2, sixel, iconv, plus
+# dvdnav/dvda/rubberband in GPL builds) with libmpvx_core.a statically baked
+# into a single monolithic mpv.exe and libmpv-2.dll (0 loose DLLs), plus
+# MSVC-compatible libmpv.lib & libmpv.def in the SDK zip.
 set -euo pipefail
 
 : "${FFBUILD_PREFIX:?not running in a FFmpeg-Builds image}"
@@ -18,12 +19,16 @@ REPO_ROOT="$PWD"
 ARCH="${1:?Usage: $0 <x86_64|arm64>}"
 
 gpl=false
-[[ $VARIANT == gpl* ]] && gpl=true
+SUFFIX="-lgpl"
+if [[ $VARIANT == gpl* ]]; then
+    gpl=true
+    SUFFIX=""
+fi
 
 git config --global --add safe.directory '*' || true
 
 # 1. Cross-compile & strip libmpvx_core.a (Rust engine)
-echo "::group::Building libmpvx_core.a for ${FFBUILD_RUST_TARGET}"
+echo "::group::Building libmpvx_core.a for ${FFBUILD_RUST_TARGET} (${VARIANT})"
 TARGET_LOWER="$(echo "$FFBUILD_RUST_TARGET" | tr '-' '_')"
 TARGET_UPPER="$(echo "$FFBUILD_RUST_TARGET" | tr '[:lower:]-' '[:upper:]_')"
 export "CC_${TARGET_LOWER}=${CC}"
@@ -51,7 +56,7 @@ CXXFLAGS="${CXXFLAGS/-I${FFBUILD_PREFIX}\/include/-isystem${FFBUILD_PREFIX}/incl
 
 gitclone="git clone --depth=1 --recursive --shallow-submodules"
 
-echo "::group::Building FFmpeg (full official feature set)"
+echo "::group::Building FFmpeg (full official feature set - ${VARIANT})"
 $gitclone https://github.com/FFmpeg/FFmpeg.git ffmpeg
 pushd ffmpeg
 # Disable librav1e/librsvg (they bundle a second Rust std runtime that clashes with libmpvx_core.a)
@@ -133,7 +138,7 @@ ninja cppwinrt
 popd
 echo "::endgroup::"
 
-echo "::group::Building mpv + libmpv + mpvx (100% official features)"
+echo "::group::Building mpv + libmpv + mpvx (100% official features - ${VARIANT})"
 mkdir -p subprojects
 meson wrap install mujs
 meson subprojects download
@@ -174,23 +179,23 @@ meson setup build "${mpv_args[@]}"
 meson compile -C build
 echo "::endgroup::"
 
-echo "::group::Packaging single-binary Windows player & SDK"
+echo "::group::Packaging single-binary Windows player & SDK (${VARIANT})"
 license=LICENSE.LGPL
 if $gpl; then
     license=LICENSE.GPL
 fi
 
-PLAYER_STAGE="${REPO_ROOT}/dist/mpvx-windows-${ARCH}"
-SDK_STAGE="${REPO_ROOT}/dist/mpvx-windows-${ARCH}-sdk"
+PLAYER_STAGE="${REPO_ROOT}/dist/mpvx-windows-${ARCH}${SUFFIX}"
+SDK_STAGE="${REPO_ROOT}/dist/mpvx-windows-${ARCH}${SUFFIX}-sdk"
 rm -rf "$PLAYER_STAGE" "$SDK_STAGE"
 mkdir -p "$PLAYER_STAGE" "$SDK_STAGE/include/mpv"
 
-# Player archive (matches official mpv-*-w64-mingw32-full.zip layout: 1 single mpv.exe, 0 loose DLLs)
+# Player archive (1 single mpv.exe, 0 loose DLLs)
 cp -p build/mpv.exe build/mpv.com etc/mpv-*.bat "$license" "$PLAYER_STAGE/"
 cp -p "$FFBUILD_PREFIX"/share/java/libbluray-*.jar "$PLAYER_STAGE/" 2>/dev/null || true
 "${FFBUILD_CROSS_PREFIX}strip" "$PLAYER_STAGE/mpv.exe" "$PLAYER_STAGE/mpv.com"
 
-# SDK archive (matches official libmpv-*-w64-mingw32-gpl.zip + MSVC .lib/.def + mpvx.h)
+# SDK archive (libmpv-2.dll + MinGW .dll.a + MSVC .lib/.def + headers)
 MPV_DLL_NAME=""
 for f in build/libmpv*.dll; do
   [ -f "$f" ] || continue
@@ -203,10 +208,55 @@ cp -p "$FFBUILD_PREFIX"/share/java/libbluray-*.jar "$SDK_STAGE/" 2>/dev/null || 
 cp -p include/mpv/*.h "$SDK_STAGE/include/mpv/"
 cp -p "${REPO_ROOT}/include/mpvx.h" "$SDK_STAGE/include/"
 
-# Generate MSVC-compatible libmpv.def & libmpv.lib for Visual Studio consumers
-MPV_DEF="$(find build -maxdepth 2 \( -name 'mpv.def' -o -name 'libmpv*.def' \) | head -n 1 || true)"
-if [ -n "$MPV_DEF" ] && [ -n "$MPV_DLL_NAME" ]; then
-  cp -p "$MPV_DEF" "$SDK_STAGE/libmpv.def"
+# Generate libmpv.def directly from the PE export table of libmpv-2.dll and build MSVC libmpv.lib
+if [ -n "$MPV_DLL_NAME" ]; then
+  python3 - "$SDK_STAGE/$MPV_DLL_NAME" "$SDK_STAGE/libmpv.def" "$MPV_DLL_NAME" <<'PYEOF'
+import struct, sys
+
+dll_path, def_path, dll_name = sys.argv[1], sys.argv[2], sys.argv[3]
+data = open(dll_path, "rb").read()
+pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+assert data[pe_off:pe_off+4] == b"PE\0\0"
+num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+opt_off = pe_off + 24
+magic = struct.unpack_from("<H", data, opt_off)[0]
+# Export directory RVA is at opt_off + 112 (PE32+) or opt_off + 96 (PE32)
+exp_rva, exp_size = struct.unpack_from("<II", data, opt_off + (112 if magic == 0x20B else 96))
+sec_off = opt_off + opt_size
+sections = []
+for i in range(num_sections):
+    off = sec_off + i * 40
+    vsize, va, rsize, roff = struct.unpack_from("<IIII", data, off + 8)
+    sections.append((va, max(vsize, rsize), roff))
+
+def rva_to_off(rva):
+    for va, sz, roff in sections:
+        if va <= rva < va + sz:
+            return roff + (rva - va)
+    raise ValueError(f"RVA 0x{rva:x} not mapped")
+
+def read_cstr(off):
+    end = data.index(b"\0", off)
+    return data[off:end].decode("ascii", errors="replace")
+
+names = []
+if exp_rva:
+    eo = rva_to_off(exp_rva)
+    num_names = struct.unpack_from("<I", data, eo + 24)[0]
+    names_rva = struct.unpack_from("<I", data, eo + 32)[0]
+    names_off = rva_to_off(names_rva)
+    for i in range(num_names):
+        nrva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+        names.append(read_cstr(rva_to_off(nrva)))
+
+with open(def_path, "w", newline="\n") as f:
+    f.write(f"LIBRARY {dll_name}\nEXPORTS\n")
+    for n in sorted(set(names)):
+        f.write(f"    {n}\n")
+print(f"Generated {def_path} with {len(names)} exported symbols")
+PYEOF
+
   if command -v "${FFBUILD_CROSS_PREFIX}dlltool" >/dev/null 2>&1; then
     "${FFBUILD_CROSS_PREFIX}dlltool" -d "$SDK_STAGE/libmpv.def" -l "$SDK_STAGE/libmpv.lib" -D "$MPV_DLL_NAME"
   elif command -v llvm-dlltool >/dev/null 2>&1; then
@@ -216,12 +266,12 @@ if [ -n "$MPV_DEF" ] && [ -n "$MPV_DLL_NAME" ]; then
   fi
 fi
 
-# Zip cleanly via Python (guaranteed available in container)
+# Zip cleanly via Python
 python3 - <<PYEOF
 import zipfile, os
 for stage, out_name in [
-    ("${PLAYER_STAGE}", "${REPO_ROOT}/mpvx-windows-${ARCH}.zip"),
-    ("${SDK_STAGE}", "${REPO_ROOT}/mpvx-windows-${ARCH}-sdk.zip"),
+    ("${PLAYER_STAGE}", "${REPO_ROOT}/mpvx-windows-${ARCH}${SUFFIX}.zip"),
+    ("${SDK_STAGE}", "${REPO_ROOT}/mpvx-windows-${ARCH}${SUFFIX}-sdk.zip"),
 ]:
     with zipfile.ZipFile(out_name, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for root, _, files in os.walk(stage):

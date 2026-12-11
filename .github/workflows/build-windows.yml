@@ -1,12 +1,12 @@
-name: Build Windows (full-feature single-binary mpv + libmpv + mpvx)
+name: Build Windows (MinGW GPL/LGPL + MSVC player, SDK & PDB)
 
 on:
   workflow_call:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Windows ${{ matrix.arch }}
+  build-mingw:
+    name: Windows MinGW ${{ matrix.arch }} (${{ matrix.variant }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -14,28 +14,148 @@ jobs:
         include:
           - arch: x86_64
             ffbuild_target: win64
+            variant: gpl
+            suffix: ""
           - arch: arm64
             ffbuild_target: winarm64
+            variant: gpl
+            suffix: ""
+          - arch: x86_64
+            ffbuild_target: win64
+            variant: lgpl
+            suffix: "-lgpl"
+          - arch: arm64
+            ffbuild_target: winarm64
+            variant: lgpl
+            suffix: "-lgpl"
     container:
-      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/${{ matrix.ffbuild_target }}-gpl:latest
+      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/${{ matrix.ffbuild_target }}-${{ matrix.variant }}:latest
       env:
         WINEPREFIX: /tmp/wine
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build full-feature single-binary Windows mpv.exe & libmpv-2.dll
+      - name: Build single-binary Windows mpv.exe & libmpv-2.dll (${{ matrix.variant }})
         run: |
           bash scripts/build-windows-mingw64-full.sh "${{ matrix.arch }}"
 
       - name: Upload player archive
         uses: actions/upload-artifact@v4
         with:
-          name: mpvx-windows-${{ matrix.arch }}
-          path: mpvx-windows-${{ matrix.arch }}.zip
+          name: mpvx-windows-${{ matrix.arch }}${{ matrix.suffix }}
+          path: mpvx-windows-${{ matrix.arch }}${{ matrix.suffix }}.zip
 
       - name: Upload SDK archive
         uses: actions/upload-artifact@v4
         with:
-          name: mpvx-windows-${{ matrix.arch }}-sdk
-          path: mpvx-windows-${{ matrix.arch }}-sdk.zip
+          name: mpvx-windows-${{ matrix.arch }}${{ matrix.suffix }}-sdk
+          path: mpvx-windows-${{ matrix.arch }}${{ matrix.suffix }}-sdk.zip
+
+  build-msvc:
+    name: Windows MSVC ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            vs_arch: x64
+            target: x86_64-pc-windows-msvc
+            os: windows-2025
+          - arch: arm64
+            vs_arch: arm64
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    env:
+      CC: "ccache clang"
+      CXX: "ccache clang++"
+      CC_LD: "lld-link"
+      CXX_LD: "lld-link"
+      RUST_LD: "lld-link"
+      WINDRES: "llvm-rc"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_DIR: "${{ github.workspace }}\\.ccache"
+      CCACHE_MAXSIZE: 500M
+
+    steps:
+      - name: Disable autocrlf
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: msvc-ccache-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            msvc-ccache-${{ matrix.target }}-
+
+      - name: Install Winget on windows-11-arm
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force
+          Repair-WinGetPackageManager -Latest -Force
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade meson ninja
+          winget install --accept-source-agreements --accept-package-agreements Ccache.Ccache NASM.NASM
+          echo "$env:LOCALAPPDATA\Microsoft\WinGet\Links" >> $env:GITHUB_PATH
+          rustup target add ${{ matrix.target }}
+
+      - name: Find Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          }
+          if (-not $vsPath) { throw "Could not find a Visual Studio installation" }
+          "VS=$vsPath"
+          "VS=$vsPath" >> $env:GITHUB_ENV
+
+      - name: Build MSVC player, SDK & PDB
+        id: build
+        shell: pwsh
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne 'C:\Program Files\LLVM\bin' -and `
+                                                             $_ -ne 'C:\Program Files\CMake\bin' -and `
+                                                             $_ -ne 'C:\Strawberry\c\bin' }) -join ';'
+          $env:PATH += ';C:\Program Files\NASM'
+          Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.vs_arch }} -host_arch=${{ matrix.vs_arch }}"
+          ./scripts/build-windows-msvc.ps1 -Arch "${{ matrix.arch }}" -Target "${{ matrix.target }}"
+
+      - name: Print meson log on failure
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          if (Test-Path mpv/build/meson-logs/meson-log.txt) {
+            Get-Content mpv/build/meson-logs/meson-log.txt -Tail 200
+          }
+
+      - name: Upload MSVC player archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-windows-${{ matrix.arch }}-msvc
+          path: mpvx-windows-${{ matrix.arch }}-msvc.zip
+
+      - name: Upload MSVC SDK archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-windows-${{ matrix.arch }}-msvc-sdk
+          path: mpvx-windows-${{ matrix.arch }}-msvc-sdk.zip
+
+      - name: Upload MSVC PDB archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpvx-windows-${{ matrix.arch }}-msvc-pdb
+          path: mpvx-windows-${{ matrix.arch }}-msvc-pdb.zip
