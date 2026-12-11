@@ -148,6 +148,7 @@ jobs:
               -Dmacos-media-player=disabled \
               -Dmacos-touchbar=disabled \
               -Dcoreaudio=disabled \
+              -Davfoundation=disabled \
               -Dlua=disabled \
               -Djavascript=disabled \
               -Dvulkan=disabled \
