@@ -295,7 +295,7 @@ $projects = @(
     @{
         Path = "$subprojects/vulkan-loader.wrap"
         URL = "https://github.com/KhronosGroup/Vulkan-Loader"
-        Revision = "main"
+        Revision = "v1.4.369"
         Method = "cmake"
     },
     @{
@@ -306,7 +306,7 @@ $projects = @(
     @{
         Path = "$subprojects/aom-cmake.wrap"
         URL = "https://aomedia.googlesource.com/aom"
-        Revision = "main"
+        Revision = "b64bd5b78635440b68dc7e62c26957be0be6b7cf"
     }
 )
 
