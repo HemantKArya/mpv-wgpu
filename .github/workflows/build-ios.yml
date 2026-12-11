@@ -24,23 +24,36 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build libmpvx_core.a for iOS Device (arm64) & Simulator (arm64 + x86_64)
+      - name: Build & strip libmpvx_core.a for iOS Device (arm64) & Simulator (arm64 + x86_64)
         run: |
           export IPHONEOS_DEPLOYMENT_TARGET=15.0
           cargo build --profile release-small --target aarch64-apple-ios -p mpvx-core
           cargo build --profile release-small --target aarch64-apple-ios-sim -p mpvx-core
           cargo build --profile release-small --target x86_64-apple-ios -p mpvx-core
+
           SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          RUST_LLVM_OBJCOPY="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-objcopy"
           RUST_LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip"
+
           for slice in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
             lib="target/$slice/release-small/libmpvx_core.a"
-            if [ -x "$RUST_LLVM_STRIP" ]; then
-              "$RUST_LLVM_STRIP" --strip-debug "$lib" || true
+            echo "Before strip ($slice): $(ls -lh "$lib")"
+            if [ -x "$RUST_LLVM_OBJCOPY" ]; then
+              "$RUST_LLVM_OBJCOPY" --strip-debug \
+                --remove-section=__LLVM,__bitcode \
+                --remove-section=__LLVM,__cmdline \
+                "$lib"
+            elif [ -x "$RUST_LLVM_STRIP" ]; then
+              "$RUST_LLVM_STRIP" --strip-debug \
+                --remove-section=__LLVM,__bitcode \
+                --remove-section=__LLVM,__cmdline \
+                "$lib"
             else
-              xcrun strip -S "$lib" || true
+              xcrun strip -S "$lib"
             fi
-            ls -lh "$lib"
+            xcrun ranlib "$lib" || true
+            echo "After strip  ($slice): $(ls -lh "$lib")"
           done
 
       - name: Assemble universal simulator lib & mpvx.xcframework

@@ -36,7 +36,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build libmpvx_core.a for ${{ matrix.abi }}
+      - name: Build & strip libmpvx_core.a for ${{ matrix.abi }}
         run: |
           NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
           if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
@@ -60,9 +60,12 @@ jobs:
           export "CARGO_TARGET_${TARGET_UPPER}_AR=${AR}"
 
           cargo build --profile release-small --target ${{ matrix.rust_target }} -p mpvx-core
-          "$TOOLCHAIN/bin/llvm-strip" --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd \
-            "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" || true
-          ls -lh "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a"
+
+          LIB="target/${{ matrix.rust_target }}/release-small/libmpvx_core.a"
+          echo "Before strip: $(ls -lh "$LIB")"
+          "${NDK_BIN}/llvm-strip" --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd "$LIB"
+          "${NDK_BIN}/llvm-ranlib" "$LIB"
+          echo "After strip:  $(ls -lh "$LIB")"
 
       - name: Package & verify mpvx-android-${{ matrix.abi }}.tar.gz
         run: |
