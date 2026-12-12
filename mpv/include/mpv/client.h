@@ -1734,6 +1734,14 @@ MPV_EXPORT mpv_event *mpv_wait_event(mpv_handle *ctx, double timeout);
  */
 MPV_EXPORT void mpv_wakeup(mpv_handle *ctx);
 
+#ifdef __ANDROID__
+/**
+ * Calls FFmpeg's av_jni_set_java_vm(vm, NULL) when FFmpeg is statically linked
+ * into libmpv.so on Android (compatible with media_kit and Android MediaCodec).
+ */
+MPV_EXPORT int mpv_lavc_set_java_vm(void *vm);
+#endif
+
 /**
  * Set a custom function that should be called when there are new events. Use
  * this if blocking in mpv_wait_event() to wait for new events is not feasible.

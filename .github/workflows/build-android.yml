@@ -37,11 +37,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools (meson, ninja, patchelf, jinja2, glad)
+      - name: Install build tools (meson, ninja, patchelf, jinja2, glad, bzip2)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config cmake patchelf curl xz-utils \
+            meson ninja-build pkg-config cmake patchelf curl xz-utils bzip2 \
             python3-jinja2 python3-glad
 
       - name: Install Rust Android target
@@ -52,11 +52,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache Android static deps (FFmpeg, libass, FreeType, HarfBuzz, FriBidi)
+      - name: Cache Android static deps (FFmpeg, libass, Lua, mbedTLS, libxml2, FreeType, HarfBuzz, FriBidi)
         uses: actions/cache@v4
         with:
           path: android-deps/${{ matrix.abi }}
-          key: android-deps-v2-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-deps.sh') }}
+          key: android-deps-v3-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-deps.sh') }}
 
       - name: Build static Android dependencies
         run: |
@@ -101,9 +101,9 @@ jobs:
           git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git mpv/subprojects/libplacebo
 
           # Explicit export map instead of --exclude-libs,ALL:
-          # --exclude-libs,ALL forces all static archive symbols (including FFmpeg's av_jni_set_java_vm)
-          # to STV_HIDDEN, overriding --export-dynamic-symbol. A version script exports only libmpv
-          # public symbols + FFmpeg JNI hooks while keeping all other static archive symbols hidden.
+          # Exports all libmpv public symbols (including media_kit's mpv_lavc_set_java_vm)
+          # plus FFmpeg JNI entry points (av_jni_set_java_vm / av_jni_get_java_vm) while
+          # keeping all other static archive symbols hidden.
           cat > "$PWD/android-exports.map" <<'MAPEOF'
           {
             global:
@@ -162,7 +162,7 @@ jobs:
             -Dopensles=enabled \
             -Daaudio=enabled \
             -Dplain-gl=enabled \
-            -Dlua=disabled \
+            -Dlua=enabled \
             -Djavascript=disabled \
             -Diconv=disabled \
             -Dvulkan=disabled \
@@ -183,8 +183,9 @@ jobs:
           "${NDK_BIN}/llvm-strip" --strip-unneeded "$STAGE/lib/libmpv.so"
           ls -lh "$STAGE/lib/libmpv.so"
 
-          # Verify FFmpeg JNI entry points are exported for Media Kit / Android video bridges
-          "${NDK_BIN}/llvm-nm" -D "$STAGE/lib/libmpv.so" | grep -E '[[:space:]]T[[:space:]]av_jni_(set|get)_java_vm($|@)'
+          # Verify BOTH media_kit's mpv_lavc_set_java_vm AND FFmpeg's av_jni_set_java_vm are exported
+          "${NDK_BIN}/llvm-nm" -D "$STAGE/lib/libmpv.so" | grep -E '[[:space:]]T[[:space:]](mpv_lavc_set_java_vm|av_jni_(set|get)_java_vm)($|@)'
+          "${NDK_BIN}/llvm-nm" -D "$STAGE/lib/libmpv.so" | grep -qE '[[:space:]]T[[:space:]]mpv_lavc_set_java_vm($|@)'
           "${NDK_BIN}/llvm-nm" -D "$STAGE/lib/libmpv.so" | grep -qE '[[:space:]]T[[:space:]]av_jni_set_java_vm($|@)'
 
           # Bundle matching NDK libc++_shared.so so libmpv.so loads cleanly out of the box
@@ -194,14 +195,15 @@ jobs:
           "${NDK_BIN}/llvm-strip" --strip-unneeded "$STAGE/lib/libc++_shared.so"
           ls -lh "$STAGE/lib/libc++_shared.so"
 
-          # Document exact NDK & API level compatibility
+          # Document exact NDK, API level, and feature parity
           NDK_VER="$(basename "$NDK_HOME")"
           cat > "$STAGE/ANDROID_RUNTIME_INFO.txt" <<INFOEOF
           ABI: ${{ matrix.abi }}
           Min Android API: 24 (Android 7.0)
           NDK Version: ${NDK_VER}
           Bundled C++ Runtime: lib/libc++_shared.so (from NDK ${NDK_VER})
-          Exported FFmpeg JNI: av_jni_set_java_vm, av_jni_get_java_vm
+          Exported Android JNI: mpv_lavc_set_java_vm, av_jni_set_java_vm, av_jni_get_java_vm
+          Enabled Features: libplacebo (OpenGL ES), MediaCodec NDK, OpenSL ES, AAudio, Lua 5.2.4, mbedTLS 3.6.3, libxml2 2.14.3 (DASH), dav1d, libass, uchardet, mpvx (HTTP/2+3, disk-spool, ABR, native seek-preview)
           INFOEOF
 
           # Also include libmpvx_core.a & headers for direct Rust FFI access

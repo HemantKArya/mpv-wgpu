@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Cross-compile static Android dependencies (freetype, fribidi, harfbuzz, libass, dav1d, uchardet, ffmpeg)
-# for building a complete, self-contained libmpv.so with libmpvx_core.a baked in.
+# Cross-compile static Android dependencies (freetype, fribidi, harfbuzz, libass,
+# dav1d, uchardet, lua 5.2, mbedtls 3.6, libxml2 2.14, ffmpeg 7.1) for building a
+# full mpv-android-parity libmpv.so with libmpvx_core.a baked in.
 set -euo pipefail
 
 ABI="${1:?Usage: $0 <arm64-v8a|armeabi-v7a|x86_64> <ndk_home> <prefix_dir>}"
 NDK_HOME="${2:?Missing NDK_HOME}"
 PREFIX="$(mkdir -p "$3" && cd "$3" && pwd)"
 
-if [ -f "$PREFIX/.deps-complete-v2" ]; then
+if [ -f "$PREFIX/.deps-complete-v3" ]; then
   echo "[CACHE HIT] Android deps already built in $PREFIX"
   exit 0
 fi
@@ -164,7 +165,63 @@ cmake -S "$WORK/uchardet" -B "$WORK/uchardet/build" -G Ninja \
   -DBUILD_SHARED_LIBS=OFF -DBUILD_BINARY=OFF
 ninja -C "$WORK/uchardet/build" -j "$NPROC" install
 
-# 7. FFmpeg 7.1.1 (static, PIC, MediaCodec + JNI + libdav1d enabled)
+# 7. Lua 5.2.4 (mpv-android parity for user .lua scripts)
+download_extract "https://www.lua.org/ftp/lua-5.2.4.tar.gz" lua
+(
+  cd "$WORK/lua"
+  LUA_MYCFLAGS="-fPIC -Dgetlocaledecpoint\\(\\)=\\(46\\) -Dlua_fseek"
+  make CC="$CC" AR="$AR rc" RANLIB="$RANLIB" \
+    MYCFLAGS="$LUA_MYCFLAGS" \
+    PLAT=linux LUA_T= LUAC_T= -j "$NPROC"
+  make INSTALL_TOP="$PREFIX" TO_BIN=/dev/null install
+  mkdir -p "$PREFIX/lib/pkgconfig"
+  make INSTALL_TOP="$PREFIX" pc > "$PREFIX/lib/pkgconfig/lua.pc"
+  cat >> "$PREFIX/lib/pkgconfig/lua.pc" <<'LUAEOF'
+Name: Lua
+Description: Lua 5.2 scripting engine
+Version: ${version}
+Libs: -L${libdir} -llua
+Cflags: -I${includedir}
+LUAEOF
+)
+
+# 8. mbedTLS 3.6.3 (HTTPS/TLS for FFmpeg HLS/DASH/RTMPS fallback streams)
+download_extract "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.3/mbedtls-3.6.3.tar.bz2" mbedtls
+(
+  cd "$WORK/mbedtls"
+  python3 scripts/config.py set MBEDTLS_THREADING_C
+  python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
+  python3 scripts/config.py set MBEDTLS_PLATFORM_DEV_RANDOM '"/dev/urandom"'
+)
+cmake -S "$WORK/mbedtls" -B "$WORK/mbedtls/build" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="$ABI" \
+  -DANDROID_PLATFORM="android-${API_LEVEL}" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DCMAKE_C_FLAGS="-fPIC" \
+  -DENABLE_TESTING=OFF \
+  -DENABLE_PROGRAMS=OFF \
+  -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+  -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
+ninja -C "$WORK/mbedtls/build" -j "$NPROC" install
+
+# 9. libxml2 2.14.3 (DASH .mpd manifest parsing in FFmpeg, matching mpv-android)
+download_extract "https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.3.tar.xz" libxml2
+meson setup "$WORK/libxml2/build" "$WORK/libxml2" \
+  --cross-file "$CROSS_FILE" \
+  --prefix="$PREFIX" \
+  -Dminimum=true \
+  -Dpush=enabled \
+  -Dreader=enabled \
+  -Dsax1=enabled \
+  -Diso8859x=enabled \
+  -Dpattern=enabled \
+  -Dpython=disabled \
+  -Diconv=disabled
+ninja -C "$WORK/libxml2/build" -j "$NPROC" install
+
+# 10. FFmpeg 7.1.1 (static, PIC, GPLv3 + MediaCodec + JNI + mbedTLS + libxml2 + libdav1d)
 download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
 (
   cd "$WORK/ffmpeg"
@@ -185,6 +242,8 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --enable-static \
     --disable-shared \
     --enable-pic \
+    --enable-gpl \
+    --enable-version3 \
     --disable-programs \
     --disable-doc \
     --disable-debug \
@@ -194,12 +253,14 @@ download_extract "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg
     --enable-zlib \
     --enable-jni \
     --enable-mediacodec \
+    --enable-mbedtls \
+    --enable-libxml2 \
     --enable-libdav1d \
     $FF_EXTRA
   make -j "$NPROC"
   make install
 )
 
-touch "$PREFIX/.deps-complete-v2"
+touch "$PREFIX/.deps-complete-v3"
 echo "[OK] Android static deps installed to $PREFIX"
 ls -lh "$PREFIX/lib/"*.a

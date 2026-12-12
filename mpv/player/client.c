@@ -14,6 +14,9 @@
  */
 
 #include <assert.h>
+#ifdef __ANDROID__
+#include <libavcodec/jni.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -983,6 +986,13 @@ void mpv_wakeup(mpv_handle *ctx)
     wakeup_client(ctx);
     mp_mutex_unlock(&ctx->lock);
 }
+
+#ifdef __ANDROID__
+int mpv_lavc_set_java_vm(void *vm)
+{
+    return av_jni_set_java_vm(vm, NULL);
+}
+#endif
 
 // map client API types to internal types
 static const struct m_option type_conv[] = {
