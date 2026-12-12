@@ -19,7 +19,7 @@ jobs:
       - run: |
           apt-get update
           apt-get install -y --no-install-recommends git ca-certificates rustc golang-go build-essential pkg-config meson ninja-build nasm python3-jinja2 libcurl4-openssl-dev libssl-dev libxml2-dev zlib1g-dev libass-dev libunibreak-dev libx11-dev libxext-dev libxrandr-dev libxss-dev libxpresent-dev libxinerama-dev libxkbcommon-dev libxfixes-dev libegl-dev libgl-dev libluajit-5.1-dev xvfb xauth libvulkan-dev libpulse-dev libasound2-dev ffmpeg
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: bash mpvx/deps.sh
       - run: |
           meson setup build -Dmpvx=true -Dlibcurl=enabled -Dbuildtype=release -Dtests=true
@@ -48,7 +48,7 @@ jobs:
       matrix:
         target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android, aarch64-apple-ios, x86_64-pc-windows-gnu]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: |
           rustup target add ${{ matrix.target }}
           rustc --target ${{ matrix.target }} --edition=2021 --crate-type=lib --emit=obj -O -Cpanic=abort -Crelocation-model=pic mpvx/policy.rs -o policy.o
@@ -62,7 +62,7 @@ jobs:
     container:
       image: ghcr.io/ffmpeg-builds/ffmpeg-builds/${{ matrix.target }}-${{ matrix.variant }}:latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: ./ci/build-mingw64-full.sh
         env:
           CONTAINER_ID: ${{ job.container.id }}
@@ -89,7 +89,7 @@ jobs:
           - {os: macos-15, target: x86_64-apple-ios}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
           go-version-file: mpvx/tunnel/go.mod
@@ -146,7 +146,7 @@ jobs:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
           go-version-file: mpvx/tunnel/go.mod
@@ -172,7 +172,7 @@ jobs:
   tunnel:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
           go-version-file: mpvx/tunnel/go.mod
@@ -196,7 +196,7 @@ jobs:
     needs: [linux, windows, mobile, xcframework, macos, tunnel, cross-policy]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v5
         with:
           path: packages
