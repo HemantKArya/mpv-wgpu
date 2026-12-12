@@ -207,11 +207,12 @@ cmake -S "$WORK/mbedtls" -B "$WORK/mbedtls/build" -G Ninja \
   -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
 ninja -C "$WORK/mbedtls/build" -j "$NPROC" install
 
-# 9. libxml2 2.14.3 (DASH .mpd manifest parsing in FFmpeg, matching mpv-android)
-download_extract "https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.3.tar.xz" libxml2
+# 9. libxml2 2.15.4 (exact mpv-android version; DASH .mpd manifest parsing in FFmpeg)
+download_extract "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz" libxml2
 meson setup "$WORK/libxml2/build" "$WORK/libxml2" \
   --cross-file "$CROSS_FILE" \
   --prefix="$PREFIX" \
+  --libdir=lib \
   -Dminimum=true \
   -Dpush=enabled \
   -Dreader=enabled \
