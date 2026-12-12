@@ -51,6 +51,7 @@ jobs:
           ./test_upstream_symbol_parity
 
           cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            -DMPVX_STANDALONE_PREVIEW_TEST \
             mpv/player/seek_preview_native.c \
             tests/test_native_seek_preview.c \
             target/release/libmpvx_core.a \
@@ -72,6 +73,7 @@ jobs:
           ./test_upstream_symbol_parity
 
           cc -std=c11 -Wall -Wextra -Werror -O2 -I include -I mpv \
+            -DMPVX_STANDALONE_PREVIEW_TEST \
             mpv/player/seek_preview_native.c \
             tests/test_native_seek_preview.c \
             target/release/libmpvx_core.a \

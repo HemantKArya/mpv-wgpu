@@ -101,7 +101,7 @@ impl ShardedPacketFreelist {
         buf.clear();
         let shard = &self.shards[self.shard_index()];
         let mut bins = shard.bins.lock();
-        if bins[cls].len() < 64 && self.cached_bytes.fetch_update(
+        if bins[cls].len() < 64 && self.cached_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |cached| cached.checked_add(cap).filter(|&n| n <= self.max_cached_bytes),

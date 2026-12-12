@@ -5,11 +5,19 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(MPVX_STANDALONE_PREVIEW_TEST) && defined(__has_include)
+#if __has_include("config.h") && __has_include(<libavcodec/avcodec.h>)
+#define MPVX_HAVE_FFMPEG_PREVIEW 1
+#endif
+#endif
+
+#ifdef MPVX_HAVE_FFMPEG_PREVIEW
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+#endif
 #include "seek_preview_native.h"
 
 struct mp_seek_preview_ctx {
@@ -113,6 +121,11 @@ bool mp_seek_preview_decode_frame(const char *path, double ts_secs, uint32_t max
                                   uint8_t **out_jpeg, size_t *out_len,
                                   uint32_t *out_w, uint32_t *out_h)
 {
+#ifndef MPVX_HAVE_FFMPEG_PREVIEW
+    (void)path; (void)ts_secs; (void)max_dim;
+    (void)out_jpeg; (void)out_len; (void)out_w; (void)out_h;
+    return false;
+#else
     if (!path || !path[0] || !isfinite(ts_secs) || ts_secs < 0.0 ||
         !out_jpeg || !out_len || !out_w || !out_h)
         return false;
@@ -269,6 +282,7 @@ cleanup:
     avformat_close_input(&fmt);
     av_dict_free(&open_opts);
     return ok;
+#endif
 }
 
 void mp_seek_preview_uninit(mp_seek_preview_ctx_t *ctx)
