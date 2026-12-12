@@ -185,12 +185,13 @@ Cflags: -I${includedir}
 LUAEOF
 )
 
-# 8. mbedTLS 3.6.3 (HTTPS/TLS for FFmpeg HLS/DASH/RTMPS fallback streams)
-download_extract "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.3/mbedtls-3.6.3.tar.bz2" mbedtls
+# 8. mbedTLS 3.6.8 (matches mpv-android for NDK r30; HTTPS/TLS for FFmpeg HLS/DASH/RTMPS)
+download_extract "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2" mbedtls
 (
   cd "$WORK/mbedtls"
   python3 scripts/config.py set MBEDTLS_THREADING_C
   python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
+  python3 scripts/config.py set MBEDTLS_PLATFORM_DEV_RANDOM '"/dev/urandom"'
 )
 cmake -S "$WORK/mbedtls" -B "$WORK/mbedtls/build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
@@ -199,6 +200,7 @@ cmake -S "$WORK/mbedtls" -B "$WORK/mbedtls/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_C_FLAGS="-fPIC" \
+  -DMBEDTLS_FATAL_WARNINGS=OFF \
   -DENABLE_TESTING=OFF \
   -DENABLE_PROGRAMS=OFF \
   -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
