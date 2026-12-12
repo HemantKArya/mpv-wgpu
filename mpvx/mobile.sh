@@ -11,6 +11,7 @@ export PKG_CONFIG_LIBDIR=$p/lib/pkgconfig PKG_CONFIG_PATH=
 export CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC"
 cpu=${target%%-*}
 arch=$cpu
+cross=(--buildtype=release --prefer-static)
 case $cpu in
     armv7) cpu=arm; arch=arm ;;
     i686) cpu=x86; arch=x86 ;;
@@ -40,6 +41,13 @@ case $target in
         if [[ $target = aarch64-apple-ios ]]; then sdk=iphoneos; min=-miphoneos-version-min=15.0; fi
         iosarch=${cpu/aarch64/arm64}
         export SDKROOT=$(xcrun --sdk "$sdk" --show-sdk-path)
+        # FriBidi's table generators run on the macOS build machine.
+        macos_sdk=$(xcrun --sdk macosx --show-sdk-path)
+        cat > native.ini <<NATIVE
+[binaries]
+c = ['$(xcrun --sdk macosx --find clang)', '-isysroot', '$macos_sdk']
+NATIVE
+        cross+=(--native-file="$work/native.ini")
         for bin in clang clang++; do
             printf '#!/bin/sh\nexec xcrun --sdk %s %s -arch %s %s -isysroot "%s" "$@"\n' "$sdk" "$bin" "$iosarch" "$min" "$SDKROOT" > "$work/$bin"
             chmod +x "$work/$bin"
@@ -64,7 +72,7 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 CROSS
-cross=(--cross-file="$work/cross.ini" --buildtype=release --prefer-static)
+cross+=(--cross-file="$work/cross.ini")
 fetch() {
     if [[ ! -d $1 ]]; then
         [[ -f $1.tar ]] || curl --retry 3 -fLsS "$2" -o "$1.tar"
