@@ -2,7 +2,14 @@
  * mpv/player/seek_preview_native.c
  * 100% Native C11 + Rust 4-Tier Hover Seek-Preview Controller (Zero Lua, Zero Double-Player).
  */
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/dict.h>
+#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
 #include "seek_preview_native.h"
 
 struct mp_seek_preview_ctx {
@@ -92,6 +99,176 @@ int64_t mp_seek_preview_copy_tile(mp_seek_preview_ctx_t *ctx, double timestamp,
     if (!ctx || !ctx->rust_engine)
         return MPVX_ERR_INVALID_ARG;
     return mpvx_preview_copy_tile(ctx->rust_engine, timestamp, out, capacity);
+}
+
+int64_t mp_seek_preview_copy_storyboard_uri(mp_seek_preview_ctx_t *ctx, double timestamp,
+                                            char *out, size_t capacity)
+{
+    if (!ctx || !ctx->rust_engine)
+        return MPVX_ERR_INVALID_ARG;
+    return mpvx_preview_copy_storyboard_uri(ctx->rust_engine, timestamp, out, capacity);
+}
+
+bool mp_seek_preview_decode_frame(const char *path, double ts_secs, uint32_t max_dim,
+                                  uint8_t **out_jpeg, size_t *out_len,
+                                  uint32_t *out_w, uint32_t *out_h)
+{
+    if (!path || !path[0] || !isfinite(ts_secs) || ts_secs < 0.0 ||
+        !out_jpeg || !out_len || !out_w || !out_h)
+        return false;
+
+    *out_jpeg = NULL;
+    *out_len = 0;
+    *out_w = 0;
+    *out_h = 0;
+
+    if (max_dim < 64)
+        max_dim = 64;
+    if (max_dim > 640)
+        max_dim = 640;
+
+    bool ok = false;
+    AVFormatContext *fmt = NULL;
+    AVDictionary *open_opts = NULL;
+    AVCodecContext *dec_ctx = NULL;
+    AVCodecContext *enc_ctx = NULL;
+    struct SwsContext *sws = NULL;
+    AVFrame *frame = NULL;
+    AVFrame *scaled = NULL;
+    AVPacket *pkt = NULL;
+    AVPacket *jpg_pkt = NULL;
+
+    av_dict_set(&open_opts, "rw_timeout", "5000000", 0);
+    if (avformat_open_input(&fmt, path, NULL, &open_opts) < 0)
+        goto cleanup;
+    if (avformat_find_stream_info(fmt, NULL) < 0)
+        goto cleanup;
+
+    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (vidx < 0)
+        goto cleanup;
+
+    AVStream *vst = fmt->streams[vidx];
+    const AVCodec *dec = avcodec_find_decoder(vst->codecpar->codec_id);
+    if (!dec)
+        goto cleanup;
+
+    dec_ctx = avcodec_alloc_context3(dec);
+    if (!dec_ctx || avcodec_parameters_to_context(dec_ctx, vst->codecpar) < 0)
+        goto cleanup;
+    dec_ctx->thread_count = 1;
+    if (avcodec_open2(dec_ctx, dec, NULL) < 0)
+        goto cleanup;
+
+    if (ts_secs > 0.0) {
+        int64_t seek_ts = (vst->time_base.num > 0 && vst->time_base.den > 0)
+            ? (int64_t)(ts_secs / av_q2d(vst->time_base))
+            : (int64_t)(ts_secs * AV_TIME_BASE);
+        int seek_stream = (vst->time_base.num > 0 && vst->time_base.den > 0) ? vidx : -1;
+        av_seek_frame(fmt, seek_stream, seek_ts, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(dec_ctx);
+    }
+
+    frame = av_frame_alloc();
+    pkt = av_packet_alloc();
+    if (!frame || !pkt)
+        goto cleanup;
+
+    bool got_frame = false;
+    for (int tries = 0; tries < 256 && av_read_frame(fmt, pkt) >= 0; tries++) {
+        if (pkt->stream_index == vidx) {
+            if (avcodec_send_packet(dec_ctx, pkt) >= 0) {
+                if (avcodec_receive_frame(dec_ctx, frame) == 0) {
+                    got_frame = true;
+                    av_packet_unref(pkt);
+                    break;
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (!got_frame) {
+        avcodec_send_packet(dec_ctx, NULL);
+        if (avcodec_receive_frame(dec_ctx, frame) == 0)
+            got_frame = true;
+    }
+    if (!got_frame || frame->width <= 0 || frame->height <= 0)
+        goto cleanup;
+
+    int dst_w = frame->width;
+    int dst_h = frame->height;
+    if (dst_w > (int)max_dim || dst_h > (int)max_dim) {
+        if (dst_w >= dst_h) {
+            dst_h = (int)((int64_t)dst_h * (int64_t)max_dim / dst_w);
+            dst_w = (int)max_dim;
+        } else {
+            dst_w = (int)((int64_t)dst_w * (int64_t)max_dim / dst_h);
+            dst_h = (int)max_dim;
+        }
+    }
+    dst_w = (dst_w & ~1) > 0 ? (dst_w & ~1) : 2;
+    dst_h = (dst_h & ~1) > 0 ? (dst_h & ~1) : 2;
+
+    scaled = av_frame_alloc();
+    if (!scaled)
+        goto cleanup;
+    scaled->format = AV_PIX_FMT_YUVJ420P;
+    scaled->width = dst_w;
+    scaled->height = dst_h;
+    if (av_frame_get_buffer(scaled, 32) < 0)
+        goto cleanup;
+
+    sws = sws_getContext(frame->width, frame->height, (enum AVPixelFormat)frame->format,
+                         dst_w, dst_h, AV_PIX_FMT_YUVJ420P,
+                         SWS_BILINEAR, NULL, NULL, NULL);
+    if (!sws)
+        goto cleanup;
+    sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize,
+              0, frame->height, scaled->data, scaled->linesize);
+
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+    if (!enc)
+        goto cleanup;
+    enc_ctx = avcodec_alloc_context3(enc);
+    if (!enc_ctx)
+        goto cleanup;
+    enc_ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
+    enc_ctx->width = dst_w;
+    enc_ctx->height = dst_h;
+    enc_ctx->time_base = (AVRational){1, 25};
+    enc_ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+    if (avcodec_open2(enc_ctx, enc, NULL) < 0)
+        goto cleanup;
+
+    jpg_pkt = av_packet_alloc();
+    if (!jpg_pkt)
+        goto cleanup;
+    if (avcodec_send_frame(enc_ctx, scaled) < 0)
+        goto cleanup;
+    if (avcodec_receive_packet(enc_ctx, jpg_pkt) < 0 || jpg_pkt->size <= 0)
+        goto cleanup;
+
+    uint8_t *buf = malloc((size_t)jpg_pkt->size);
+    if (!buf)
+        goto cleanup;
+    memcpy(buf, jpg_pkt->data, (size_t)jpg_pkt->size);
+    *out_jpeg = buf;
+    *out_len = (size_t)jpg_pkt->size;
+    *out_w = (uint32_t)dst_w;
+    *out_h = (uint32_t)dst_h;
+    ok = true;
+
+cleanup:
+    av_packet_free(&jpg_pkt);
+    av_packet_free(&pkt);
+    av_frame_free(&scaled);
+    av_frame_free(&frame);
+    sws_freeContext(sws);
+    avcodec_free_context(&enc_ctx);
+    avcodec_free_context(&dec_ctx);
+    avformat_close_input(&fmt);
+    av_dict_free(&open_opts);
+    return ok;
 }
 
 void mp_seek_preview_uninit(mp_seek_preview_ctx_t *ctx)

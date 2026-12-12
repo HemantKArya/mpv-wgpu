@@ -492,6 +492,7 @@ typedef struct MPContext {
 
     struct mp_als *als_state; // lazily initialized on first use
     struct mp_seek_preview_ctx *seek_preview;
+    int64_t mpvx_abr_last_check_ns;
 } MPContext;
 
 // Contains information about an asynchronous work item, how it can be aborted,
@@ -560,6 +561,7 @@ void mark_track_selection(struct MPContext *mpctx, int order,
 #define FLAG_MARK_SELECTION 1
 void mp_switch_track(struct MPContext *mpctx, enum stream_type type,
                      struct track *track, int flags);
+bool mpvx_abr_evaluate_and_switch(struct MPContext *mpctx, double override_bps);
 void mp_switch_track_n(struct MPContext *mpctx, int order,
                        enum stream_type type, struct track *track, int flags);
 void mp_deselect_track(struct MPContext *mpctx, struct track *track);

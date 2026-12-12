@@ -60,6 +60,8 @@
 
 #include "core.h"
 #include "seek_preview_native.h"
+#include "stream/network.h"
+#include "mpvx.h"
 #include "command.h"
 
 // Called from the demuxer thread if a new packet is available, or other changes.
@@ -615,13 +617,21 @@ static bool compare_track(struct track *t1, struct track *t2, char **langs, bool
     if (t1->stream && t2->stream && opts->hls_bitrate >= 0 &&
         t1->stream->hls_bitrate != t2->stream->hls_bitrate)
     {
-        bool t1_ok = t1->stream->hls_bitrate <= opts->hls_bitrate;
-        bool t2_ok = t2->stream->hls_bitrate <= opts->hls_bitrate;
-        if (t1_ok != t2_ok)
-            return t1_ok;
-        if (t1_ok && t2_ok)
-            return t1->stream->hls_bitrate > t2->stream->hls_bitrate;
-        return t1->stream->hls_bitrate < t2->stream->hls_bitrate;
+        struct mp_network_opts *nopts = (t1->demuxer && t1->demuxer->global) ? mp_get_config_group(NULL, t1->demuxer->global, &mp_network_conf) : NULL;
+        int64_t min_br = nopts ? nopts->mpvx_abr_min_bitrate : 0;
+        int64_t max_br = (nopts && nopts->mpvx_abr_max_bitrate > 0)
+            ? MPMIN(nopts->mpvx_abr_max_bitrate, (int64_t)opts->hls_bitrate)
+            : (int64_t)opts->hls_bitrate;
+        bool prefer_low = nopts && (nopts->mpvx_abr_mode == 2 || nopts->mpvx_abr_mode == 3);
+        talloc_free(nopts);
+        int64_t b1 = t1->stream->hls_bitrate;
+        int64_t b2 = t2->stream->hls_bitrate;
+        int r1 = b1 > max_br ? 0 : (b1 < min_br ? 1 : 2);
+        int r2 = b2 > max_br ? 0 : (b2 < min_br ? 1 : 2);
+        if (r1 != r2)
+            return r1 > r2;
+        bool lower = (r1 == 0) || (r1 == 2 && prefer_low);
+        return lower ? (b1 < b2) : (b1 > b2);
     }
     return t1->user_tid <= t2->user_tid;
 }
@@ -2370,4 +2380,63 @@ void mp_set_playlist_entry(struct MPContext *mpctx, struct playlist_entry *e)
     if (mpctx->stop_play != PT_QUIT)
         mpctx->stop_play = e ? PT_CURRENT_ENTRY : PT_STOP;
     mp_wakeup_core(mpctx);
+}
+
+bool mpvx_abr_evaluate_and_switch(struct MPContext *mpctx, double override_bps)
+{
+    if (!mpctx || !mpctx->demuxer || mpctx->num_tracks < 2)
+        return false;
+
+    struct mp_network_opts *nopts = mp_get_config_group(NULL, mpctx->global, &mp_network_conf);
+    if (!nopts)
+        return false;
+    int mode = nopts->mpvx_abr_mode;
+    int64_t min_bps = nopts->mpvx_abr_min_bitrate;
+    int64_t max_bps = nopts->mpvx_abr_max_bitrate;
+    talloc_free(nopts);
+
+    if (mode == 1) /* manual: never auto-switch */
+        return false;
+
+    struct track *cands[64];
+    int64_t bitrates[64];
+    size_t count = 0;
+    int current_idx = 0;
+    struct track *cur_vid = mpctx->current_track[0][STREAM_VIDEO];
+
+    for (int i = 0; i < mpctx->num_tracks && count < 64; i++) {
+        struct track *t = mpctx->tracks[i];
+        if (!t || t->type != STREAM_VIDEO || t->hls_bitrate <= 0)
+            continue;
+        if (t == cur_vid)
+            current_idx = (int)count;
+        cands[count] = t;
+        bitrates[count] = (int64_t)t->hls_bitrate;
+        count++;
+    }
+    if (count < 2)
+        return false;
+
+    struct demux_reader_state state;
+    demux_get_reader_state(mpctx->demuxer, &state);
+    double buffer_secs = state.ts_info.duration > 0 ? state.ts_info.duration : 10.0;
+    double measured_bps = override_bps;
+    if (measured_bps <= 0.0 && state.bytes_per_second > 0) {
+        measured_bps = (double)state.bytes_per_second * 8.0;
+    }
+
+    int32_t chosen = mpvx_abr_select_rendition(
+        mode, min_bps, max_bps, measured_bps, buffer_secs,
+        bitrates, count, current_idx);
+    if (chosen < 0 || (size_t)chosen >= count)
+        return false;
+
+    struct track *target = cands[chosen];
+    if (target == cur_vid)
+        return false;
+
+    MP_VERBOSE(mpctx, "mpvx ABR switching video rendition: %d -> %d bps (mode=%d, est=%.0f bps, buf=%.1fs)\n",
+               cur_vid ? cur_vid->hls_bitrate : 0, target->hls_bitrate, mode, measured_bps, buffer_secs);
+    mp_switch_track(mpctx, STREAM_VIDEO, target, 0);
+    return true;
 }

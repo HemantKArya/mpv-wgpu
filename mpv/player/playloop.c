@@ -1334,6 +1334,14 @@ void run_playloop(struct MPContext *mpctx)
 
     update_demuxer_properties(mpctx);
 
+    if (mpctx->demuxer && !mpctx->opts->pause) {
+        int64_t now_ns = mp_time_ns();
+        if (now_ns - mpctx->mpvx_abr_last_check_ns >= MP_TIME_MS_TO_NS(2500)) {
+            mpctx->mpvx_abr_last_check_ns = now_ns;
+            mpvx_abr_evaluate_and_switch(mpctx, 0.0);
+        }
+    }
+
     update_vo_chain_el_pair(mpctx);
 
     handle_cursor_autohide(mpctx);

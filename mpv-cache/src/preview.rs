@@ -271,6 +271,16 @@ impl SeekPreviewEngine {
         self.tiles.get(&self.quantize(timestamp)).map(|tile| tile.data.as_slice())
     }
 
+    pub fn storyboard_uri(&self, timestamp: f64) -> Option<&str> {
+        if !timestamp.is_finite() || timestamp < 0.0 {
+            return None;
+        }
+        self.storyboard
+            .iter()
+            .find(|c| timestamp >= c.start_secs && timestamp < c.end_secs)
+            .map(|c| c.uri.as_str())
+    }
+
     /// Resolve a hover-bar preview request through the 4-tier hierarchy.
     pub fn resolve_hover(
         &mut self,

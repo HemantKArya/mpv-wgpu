@@ -197,6 +197,8 @@ mpvx_status_t mpvx_preview_query(mpvx_preview_t *prev, double ts_secs, bool is_n
 /* Returns required size for NULL or short output, copied size on success,
  * or a negative status. No bytes are written to a short buffer. */
 int64_t mpvx_preview_copy_tile(mpvx_preview_t *prev, double ts_secs, uint8_t *out, size_t capacity);
+int64_t mpvx_preview_copy_storyboard_uri(mpvx_preview_t *prev, double ts_secs, char *out, size_t capacity);
+int32_t mpvx_abr_select_rendition(int32_t mode, int64_t min_bps, int64_t max_bps, double measured_bps, double buffer_secs, const int64_t *bitrates, size_t count, int32_t current_idx);
 void mpvx_preview_destroy(mpvx_preview_t *prev);
 
 #ifdef __cplusplus

@@ -7774,6 +7774,15 @@ static void cmd_seek_preview_request(void *p)
     node_map_add_int64(res, "width", (int64_t)pr.width);
     node_map_add_int64(res, "height", (int64_t)pr.height);
     node_map_add_int64(res, "byte-len", (int64_t)pr.byte_len);
+    if (pr.tier == MPVX_PREVIEW_STORYBOARD) {
+        int64_t ulen = mp_seek_preview_copy_storyboard_uri(mpctx->seek_preview, ts, NULL, 0);
+        if (ulen > 0 && ulen < 4096) {
+            char *ubuf = talloc_size(NULL, (size_t)ulen + 1);
+            if (mp_seek_preview_copy_storyboard_uri(mpctx->seek_preview, ts, ubuf, (size_t)ulen + 1) == ulen)
+                node_map_add_string(res, "uri", ubuf);
+            talloc_free(ubuf);
+        }
+    }
     node_map_add_double(res, "timestamp", ts);
 }
 
@@ -7811,15 +7820,65 @@ static void cmd_seek_preview_image(void *p)
         return;
     }
     int64_t size = mp_seek_preview_copy_tile(mpctx->seek_preview, ts, NULL, 0);
-    if (size <= 0)
+    if (size > 0) {
+        node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_string(&cmd->result, "tier", "ram-hit");
+        node_map_add_double(&cmd->result, "timestamp", ts);
+        struct mpv_byte_array *image =
+            node_map_add(&cmd->result, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
+        image->data = talloc_size(image, (size_t)size);
+        image->size = (size_t)size;
+        cmd->success = mp_seek_preview_copy_tile(mpctx->seek_preview, ts,
+                                                 image->data, (size_t)size) == size;
         return;
+    }
+
+    /* Tier-3/4 fallback: natively decode & JPEG-encode a real keyframe from active media. */
+    if (!mpctx->filename || !mpctx->filename[0] ||
+        (network && mpctx->opts->seek_preview_network == 1)) {
+        cmd->success = false;
+        return;
+    }
+
+    uint8_t *jpeg = NULL;
+    size_t jpeg_len = 0;
+    uint32_t out_w = 0, out_h = 0;
+    if (!mp_seek_preview_decode_frame(mpctx->filename, ts,
+                                      (uint32_t)mpctx->opts->seek_preview_size,
+                                      &jpeg, &jpeg_len, &out_w, &out_h) || !jpeg || !jpeg_len) {
+        free(jpeg);
+        cmd->success = false;
+        return;
+    }
+
+    /* Cache decoded JPEG in Rust Tier-1 RAM so subsequent hovers at ts are instant. */
+    (void)mp_seek_preview_store_tile(mpctx->seek_preview, ts, out_w, out_h, jpeg, jpeg_len);
+
     node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_string(&cmd->result, "tier", "decoded");
+    node_map_add_int64(&cmd->result, "width", (int64_t)out_w);
+    node_map_add_int64(&cmd->result, "height", (int64_t)out_h);
+    node_map_add_double(&cmd->result, "timestamp", ts);
     struct mpv_byte_array *image =
         node_map_add(&cmd->result, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
-    image->data = talloc_size(image, size);
-    image->size = size;
-    cmd->success = mp_seek_preview_copy_tile(mpctx->seek_preview, ts,
-                                            image->data, size) == size;
+    image->data = talloc_size(image, jpeg_len);
+    image->size = jpeg_len;
+    memcpy(image->data, jpeg, jpeg_len);
+    free(jpeg);
+    cmd->success = true;
+}
+
+static void cmd_mpvx_abr_apply(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    double override_bps = cmd->args[0].v.d;
+    bool switched = mpvx_abr_evaluate_and_switch(mpctx, override_bps);
+    struct track *cur = mpctx->current_track[0][STREAM_VIDEO];
+    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_flag(&cmd->result, "switched", switched);
+    node_map_add_int64(&cmd->result, "vid", cur ? (int64_t)cur->user_tid : 0);
+    node_map_add_int64(&cmd->result, "bitrate", cur ? (int64_t)cur->hls_bitrate : 0);
 }
 
 static void cmd_mpvx_update_url(void *p)
@@ -8444,6 +8503,7 @@ const struct mp_cmd_def mp_cmds[] = {
           {"height", OPT_INT(v.i)}, {"base64", OPT_STRING(v.s)} } },
     { "seek-preview-image", cmd_seek_preview_image, { {"timestamp", OPT_DOUBLE(v.d)} } },
     { "mpvx-update-url", cmd_mpvx_update_url, { {"url", OPT_STRING(v.s)} } },
+    { "mpvx-abr-apply", cmd_mpvx_abr_apply, { {"bandwidth-bps", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)} } },
 
     {0}
 };

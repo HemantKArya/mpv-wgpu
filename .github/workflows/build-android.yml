@@ -203,7 +203,7 @@ jobs:
           NDK Version: ${NDK_VER}
           Bundled C++ Runtime: lib/libc++_shared.so (from NDK ${NDK_VER})
           Exported Android JNI: mpv_lavc_set_java_vm, av_jni_set_java_vm, av_jni_get_java_vm
-          Enabled Features: libplacebo (OpenGL ES), MediaCodec NDK, OpenSL ES, AAudio, Lua 5.2.4, mbedTLS 3.6.3, libxml2 2.14.3 (DASH), dav1d, libass, uchardet, mpvx (HTTP/2+3, disk-spool, ABR, native seek-preview)
+          Enabled Features: libplacebo (OpenGL ES), MediaCodec NDK, OpenSL ES, AAudio, Lua 5.2.4, mbedTLS 3.6.8, libxml2 2.15.4 (DASH), dav1d, libass, uchardet, mpvx (HTTP/2+3, disk-spool, ABR, native seek-preview)
           INFOEOF
 
           # Also include libmpvx_core.a & headers for direct Rust FFI access

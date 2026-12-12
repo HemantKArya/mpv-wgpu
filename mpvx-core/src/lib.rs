@@ -820,6 +820,116 @@ pub unsafe extern "C" fn mpvx_preview_copy_tile(
     data.len() as i64
 }
 
+/// Copy the matching WebVTT storyboard sprite URI for `ts_secs` (NUL-terminated).
+#[no_mangle]
+pub unsafe extern "C" fn mpvx_preview_copy_storyboard_uri(
+    prev: *mut MpvxPreview,
+    ts_secs: f64,
+    out: *mut c_char,
+    capacity: usize,
+) -> i64 {
+    if prev.is_null() || !ts_secs.is_finite() || ts_secs < 0.0 {
+        return MpvxStatus::ErrInvalidArg as i64;
+    }
+    let engine = (*prev).0.lock();
+    let Some(uri) = engine.storyboard_uri(ts_secs) else {
+        return MpvxStatus::ErrEmpty as i64;
+    };
+    let bytes = uri.as_bytes();
+    if out.is_null() || capacity <= bytes.len() {
+        return bytes.len() as i64;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, bytes.len());
+    *out.add(bytes.len()) = 0;
+    bytes.len() as i64
+}
+
+/// Select the optimal HLS/DASH rendition index using mpv-net's AbrController.
+/// mode: 0=auto, 1=manual, 2=low-latency, 3=data-saver.
+/// Returns the chosen index in `0..count`, or -1 on invalid input.
+#[no_mangle]
+pub unsafe extern "C" fn mpvx_abr_select_rendition(
+    mode: i32,
+    min_bps: i64,
+    max_bps: i64,
+    measured_bps: f64,
+    buffer_secs: f64,
+    bitrates: *const i64,
+    count: usize,
+    current_idx: i32,
+) -> i32 {
+    if bitrates.is_null() || count == 0 || count > 256 {
+        return -1;
+    }
+    let cur = if current_idx >= 0 && (current_idx as usize) < count {
+        current_idx as usize
+    } else {
+        0
+    };
+    if mode == 1 {
+        return cur as i32;
+    }
+    let slice = slice::from_raw_parts(bitrates, count);
+    let min_u = if min_bps > 0 { min_bps as u64 } else { 0u64 };
+    let max_u = if max_bps > 0 { max_bps as u64 } else { u64::MAX };
+
+    // Build (orig_idx, bitrate) pairs sorted ascending by bitrate.
+    let mut indexed: Vec<(usize, u64)> = slice
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| if b > 0 { Some((i, b as u64)) } else { None })
+        .collect();
+    if indexed.is_empty() {
+        return cur as i32;
+    }
+    indexed.sort_by_key(|&(_, b)| b);
+
+    // Filter to [min_u, max_u]; fall back to <= max_u, then smallest overall.
+    let mut candidates: Vec<(usize, u64)> = indexed
+        .iter()
+        .copied()
+        .filter(|&(_, b)| b >= min_u && b <= max_u)
+        .collect();
+    if candidates.is_empty() {
+        candidates = indexed.iter().copied().filter(|&(_, b)| b <= max_u).collect();
+    }
+    if candidates.is_empty() {
+        candidates.push(indexed[0]);
+    }
+
+    // low-latency (2) or data-saver (3): pick lowest qualifying rendition.
+    if mode == 2 || mode == 3 {
+        return candidates[0].0 as i32;
+    }
+
+    // auto (0): use mpv-net AbrController with measured_bps & buffer_secs.
+    let est = if measured_bps.is_finite() && measured_bps > 0.0 {
+        measured_bps
+    } else {
+        // Without a live throughput measurement yet, pick highest qualifying variant.
+        return candidates[candidates.len() - 1].0 as i32;
+    };
+    let buf = if buffer_secs.is_finite() && buffer_secs >= 0.0 {
+        std::time::Duration::from_secs_f64(buffer_secs)
+    } else {
+        std::time::Duration::from_secs(10)
+    };
+    let variants: Vec<mpv_net::abr::MediaVariant> = candidates
+        .iter()
+        .map(|&(idx, bw)| mpv_net::abr::MediaVariant {
+            id: idx.to_string(),
+            bandwidth_bps: bw,
+            width: 0,
+            height: 0,
+            codecs: String::new(),
+            uri: String::new(),
+        })
+        .collect();
+    let mut ctrl = mpv_net::abr::AbrController::new(est);
+    let chosen = ctrl.select_variant(&variants, buf).unwrap_or(0);
+    candidates[chosen].0 as i32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn mpvx_preview_query(
     prev: *mut MpvxPreview,
