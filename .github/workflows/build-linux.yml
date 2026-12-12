@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config gcc g++ git file curl \
+            meson ninja-build pkg-config gcc g++ git file curl patchelf \
             libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libplacebo-dev libass-dev \
             libluajit-5.1-dev libdrm-dev libgbm-dev libvulkan-dev \
@@ -128,11 +128,31 @@ jobs:
           ARCH="${{ matrix.appimage_arch }}" APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool "$APPDIR" "$PWD/mpvx-linux-${{ matrix.arch }}.AppImage"
           ls -lh "$PWD/mpvx-linux-${{ matrix.arch }}.AppImage"
 
-          # 3. Library / SDK archive (libmpv + libmpvx_core + headers)
+          # 3. Library / SDK archive (libmpv + bundled runtime .so deps with $ORIGIN + headers + glibc info)
           for f in mpv/build/libmpv.so*; do
             [ -d "$f" ] && continue
             cp -P "$f" "$SDK_STAGE/lib/"
           done
+          ldd mpv/build/libmpv.so | awk '/=> \// {print $3}' | sort -u | while read -r so; do
+            base="$(basename "$so")"
+            case "$base" in
+              libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|ld-linux*|\
+              libgcc_s.so*|libstdc++.so*|libGL*.so*|libEGL*.so*|libvulkan*.so*|libdrm*.so*|\
+              libgbm*.so*|libwayland-*.so*|libX11*.so*|libxcb*.so*|libasound*.so*|libpipewire*.so*|libpulse*.so*)
+                continue ;;
+            esac
+            [ -f "$so" ] && cp -L "$so" "$SDK_STAGE/lib/"
+          done
+          for so in "$SDK_STAGE"/lib/*.so*; do
+            [ -f "$so" ] && [ ! -L "$so" ] && patchelf --set-rpath '$ORIGIN' "$so" 2>/dev/null || true
+          done
+          MIN_GLIBC="$(objdump -T mpv/build/libmpv.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1)"
+          cat > "$SDK_STAGE/RUNTIME_INFO.txt" <<INFOEOF
+          Arch: ${{ matrix.arch }}
+          Build OS: ${{ matrix.runner }}
+          Minimum glibc: ${MIN_GLIBC:-GLIBC_2.39}
+          RPATH: \$ORIGIN (non-core runtime .so dependencies bundled in lib/)
+          INFOEOF
           cp target/release-small/libmpvx_core.a "$SDK_STAGE/lib/"
           cp mpv/include/mpv/*.h "$SDK_STAGE/include/mpv/"
           cp include/mpvx.h "$SDK_STAGE/include/"

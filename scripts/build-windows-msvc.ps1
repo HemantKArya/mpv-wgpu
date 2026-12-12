@@ -416,7 +416,6 @@ Copy-Item .\build\mpv.exe, .\build\mpv.com, .\build\vulkan-1.dll, .\build\mpv-*.
 $MpvDll = Get-ChildItem .\build\*mpv*.dll | Select-Object -First 1
 if (-not $MpvDll) { throw "Built libmpv DLL not found in build/" }
 Copy-Item $MpvDll.FullName $SdkStage\ -Force
-Get-ChildItem .\build\*mpv*.lib | ForEach-Object { Copy-Item $_.FullName $SdkStage\ -Force }
 Copy-Item .\build\vulkan-1.dll, .\LICENSE.GPL $SdkStage\ -Force
 Copy-Item .\include\mpv\*.h "$SdkStage\include\mpv\" -Force
 Copy-Item "$RepoRoot\include\mpvx.h" "$SdkStage\include\" -Force
@@ -461,6 +460,23 @@ with open(def_path, "w", newline="\n") as f:
 print(f"Generated {def_path} with {len(names)} exported symbols")
 '@
 python -c $pyDef "$SdkStage\$($MpvDll.Name)" "$SdkStage\mpv.def" "$($MpvDll.Name)"
+
+# Generate MSVC import library (mpv.lib) directly from mpv.def targeting mpv-2.dll (NEVER mpv.exe!)
+$LibMachine = if ($Arch -eq "arm64") { "ARM64" } else { "X64" }
+& lib.exe /NOLOGO "/MACHINE:$LibMachine" "/DEF:$SdkStage\mpv.def" "/OUT:$SdkStage\mpv.lib"
+Remove-Item "$SdkStage\mpv.exp" -ErrorAction SilentlyContinue
+
+# Hard verification: assert mpv.lib imports mpv-2.dll and NOT mpv.exe
+$pyVerifyLib = @'
+import re, sys
+lib_path, expected_dll = sys.argv[1], sys.argv[2].lower()
+raw = open(lib_path, "rb").read()
+targets = sorted(set(m.decode("ascii", "ignore").lower() for m in re.findall(rb"[A-Za-z0-9_.-]+\.(?:dll|exe)", raw, re.I)))
+print(f"Verified {lib_path} import targets: {targets}")
+assert expected_dll in targets, f"Expected {expected_dll} in {lib_path}, got {targets}"
+assert "mpv.exe" not in targets, f"BUG: {lib_path} points to mpv.exe! ({targets})"
+'@
+python -c $pyVerifyLib "$SdkStage\mpv.lib" "$($MpvDll.Name)"
 
 # PDB zip (mpv.pdb + mpv-2.pdb)
 Get-ChildItem .\build\*mpv*.pdb | ForEach-Object { Copy-Item $_.FullName $PdbStage\ -Force }

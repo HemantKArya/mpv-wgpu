@@ -45,12 +45,27 @@ const struct m_sub_options mp_network_conf = {
         {"tls-key-file", OPT_STRING(tls_key_file), .flags = M_OPT_FILE},
         {"network-timeout", OPT_DOUBLE(timeout), M_RANGE(0, DBL_MAX)},
         {"http-proxy", OPT_STRING(http_proxy)},
+        {"mpvx-net-enabled", OPT_BOOL(mpvx_net_enabled)},
+        {"mpvx-net-http3", OPT_BOOL(mpvx_net_http3)},
+        {"mpvx-net-http2", OPT_BOOL(mpvx_net_http2)},
+        {"mpvx-net-max-retries", OPT_INT(mpvx_net_max_retries), M_RANGE(0, 64)},
+        {"mpvx-spool-path", OPT_STRING(mpvx_spool_path), .flags = M_OPT_FILE},
+        {"mpvx-spool-max-bytes", OPT_INT64(mpvx_spool_max_bytes), M_RANGE(0, INT64_MAX)},
+        {"mpvx-abr-mode", OPT_CHOICE(mpvx_abr_mode,
+            {"auto", 0}, {"manual", 1}, {"low-latency", 2}, {"data-saver", 3})},
+        {"mpvx-abr-max-bitrate", OPT_INT64(mpvx_abr_max_bitrate), M_RANGE(0, INT64_MAX)},
+        {"mpvx-abr-min-bitrate", OPT_INT64(mpvx_abr_min_bitrate), M_RANGE(0, INT64_MAX)},
+        {"mpvx-stream-url", OPT_STRING(mpvx_stream_url)},
         {0}
     },
     .size = sizeof(struct mp_network_opts),
     .defaults = &(const struct mp_network_opts){
         .useragent = "libmpv",
         .timeout = 60,
+        .mpvx_net_enabled = true,
+        .mpvx_net_http3 = true,
+        .mpvx_net_http2 = true,
+        .mpvx_net_max_retries = 8,
 #if HAVE_LIBCURL || LIBAVFORMAT_VERSION_MAJOR >= 63
         .tls_verify = true,
 #endif

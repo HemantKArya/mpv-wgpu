@@ -17,16 +17,19 @@ jobs:
         include:
           - abi: arm64-v8a
             rust_target: aarch64-linux-android
+            ndk_sysroot_triple: aarch64-linux-android
             ndk_triple: aarch64-linux-android24
             cpu_family: aarch64
             cpu: aarch64
           - abi: armeabi-v7a
             rust_target: armv7-linux-androideabi
+            ndk_sysroot_triple: arm-linux-androideabi
             ndk_triple: armv7a-linux-androideabi24
             cpu_family: arm
             cpu: armv7-a
           - abi: x86_64
             rust_target: x86_64-linux-android
+            ndk_sysroot_triple: x86_64-linux-android
             ndk_triple: x86_64-linux-android24
             cpu_family: x86_64
             cpu: x86_64
@@ -108,8 +111,8 @@ jobs:
           [built-in options]
           c_args = ['-O2', '-fPIC', '-I${PREFIX}/include']
           cpp_args = ['-O2', '-fPIC', '-I${PREFIX}/include']
-          c_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL']
-          cpp_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL']
+          c_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,--undefined=av_jni_set_java_vm', '-Wl,--export-dynamic-symbol=av_jni_set_java_vm']
+          cpp_link_args = ['-L${PREFIX}/lib', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,--undefined=av_jni_set_java_vm', '-Wl,--export-dynamic-symbol=av_jni_set_java_vm']
 
           [properties]
           pkg_config_libdir = '${PREFIX}/lib/pkgconfig'
@@ -163,6 +166,26 @@ jobs:
           patchelf --set-soname libmpv.so "$STAGE/lib/libmpv.so"
           "${NDK_BIN}/llvm-strip" --strip-unneeded "$STAGE/lib/libmpv.so"
           ls -lh "$STAGE/lib/libmpv.so"
+
+          # Verify FFmpeg JNI entry point is exported for Media Kit / Android video bridges
+          "${NDK_BIN}/llvm-nm" -D "$STAGE/lib/libmpv.so" | grep -E ' T av_jni_set_java_vm$'
+
+          # Bundle matching NDK libc++_shared.so so libmpv.so loads cleanly out of the box
+          LIBCXX="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.ndk_sysroot_triple }}/libc++_shared.so"
+          test -s "$LIBCXX"
+          cp "$LIBCXX" "$STAGE/lib/libc++_shared.so"
+          "${NDK_BIN}/llvm-strip" --strip-unneeded "$STAGE/lib/libc++_shared.so"
+          ls -lh "$STAGE/lib/libc++_shared.so"
+
+          # Document exact NDK & API level compatibility
+          NDK_VER="$(basename "$NDK_HOME")"
+          cat > "$STAGE/ANDROID_RUNTIME_INFO.txt" <<INFOEOF
+          ABI: ${{ matrix.abi }}
+          Min Android API: 24 (Android 7.0)
+          NDK Version: ${NDK_VER}
+          Bundled C++ Runtime: lib/libc++_shared.so (from NDK ${NDK_VER})
+          Exported FFmpeg JNI: av_jni_set_java_vm
+          INFOEOF
 
           # Also include libmpvx_core.a & headers for direct Rust FFI access
           cp "target/${{ matrix.rust_target }}/release-small/libmpvx_core.a" "$STAGE/lib/"

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct m_sub_options;
 struct mp_tags;
@@ -36,6 +37,16 @@ struct mp_network_opts {
     char *tls_key_file;
     double timeout;
     char *http_proxy;
+    bool mpvx_net_enabled;
+    bool mpvx_net_http3;
+    bool mpvx_net_http2;
+    int mpvx_net_max_retries;
+    char *mpvx_spool_path;
+    int64_t mpvx_spool_max_bytes;
+    int mpvx_abr_mode;
+    int64_t mpvx_abr_max_bitrate;
+    int64_t mpvx_abr_min_bitrate;
+    char *mpvx_stream_url;
 };
 
 extern const struct m_sub_options mp_network_conf;

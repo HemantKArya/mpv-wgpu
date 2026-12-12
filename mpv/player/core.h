@@ -491,6 +491,7 @@ typedef struct MPContext {
     int open_res_error;
 
     struct mp_als *als_state; // lazily initialized on first use
+    struct mp_seek_preview_ctx *seek_preview;
 } MPContext;
 
 // Contains information about an asynchronous work item, how it can be aborted,

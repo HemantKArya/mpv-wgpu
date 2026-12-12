@@ -85,6 +85,10 @@
 #include "osdep/terminal.h"
 
 #include "core.h"
+#include "seek_preview_native.h"
+#include "stream/network.h"
+#include "mpvx.h"
+extern bool mpvx_stream_get_live_stats(struct stream *s, mpvx_net_stats_t *out_stats, bool *out_spool_active);
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1737,6 +1741,56 @@ static int mp_property_cache_buffering(void *ctx, struct m_property *prop,
     if (state < 0)
         return M_PROPERTY_UNAVAILABLE;
     return m_property_int_ro(action, arg, state);
+}
+
+
+static int mp_property_mpvx_seek_preview_ready(void *ctx, struct m_property *prop,
+                                               int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    return m_property_bool_ro(action, arg, mpctx->seek_preview != NULL);
+}
+
+static int mp_property_mpvx_net_stats(void *ctx, struct m_property *prop,
+                                      int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){ .type = &m_option_type_node };
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET && action != M_PROPERTY_GET_NODE)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+
+    struct mp_network_opts *nopts = mp_get_config_group(NULL, mpctx->global, &mp_network_conf);
+    mpvx_net_stats_t st;
+    memset(&st, 0, sizeof(st));
+    bool spool_active = false;
+    bool active = false;
+    if (mpctx->demuxer && mpctx->demuxer->stream) {
+        active = mpvx_stream_get_live_stats(mpctx->demuxer->stream, &st, &spool_active);
+    }
+
+    struct mpv_node *res = arg;
+    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_flag(res, "active", active);
+    node_map_add_int64(res, "bytes-downloaded", (int64_t)st.bytes_downloaded);
+    node_map_add_int64(res, "reconnect-count", (int64_t)st.reconnect_count);
+    node_map_add_int64(res, "retry-count", (int64_t)st.retry_count);
+    node_map_add_int64(res, "content-length",
+                       st.content_length == UINT64_MAX ? -1 : (int64_t)st.content_length);
+    node_map_add_int64(res, "http-version", (int64_t)st.active_http_version);
+    node_map_add_flag(res, "seekable", st.seekable);
+    node_map_add_flag(res, "spool-active", spool_active);
+    if (nopts) {
+        static const char *const abr_names[] = {"auto", "manual", "low-latency", "data-saver"};
+        int m = (nopts->mpvx_abr_mode >= 0 && nopts->mpvx_abr_mode < 4) ? nopts->mpvx_abr_mode : 0;
+        node_map_add_string(res, "abr-mode", abr_names[m]);
+        node_map_add_int64(res, "abr-max-bitrate", nopts->mpvx_abr_max_bitrate);
+        node_map_add_int64(res, "abr-min-bitrate", nopts->mpvx_abr_min_bitrate);
+        talloc_free(nopts);
+    }
+    return M_PROPERTY_OK;
 }
 
 static int mp_property_demuxer_is_network(void *ctx, struct m_property *prop,
@@ -4721,6 +4775,8 @@ static const struct m_property mp_properties_base[] = {
     {"media-title", mp_property_media_title},
     {"stream-path", mp_property_stream_path},
     {"current-demuxer", mp_property_demuxer},
+    {"mpvx-net-stats", mp_property_mpvx_net_stats},
+    {"mpvx-seek-preview-ready", mp_property_mpvx_seek_preview_ready},
     {"file-format", mp_property_file_format},
     {"stream-pos", mp_property_stream_pos},
     {"stream-end", mp_property_stream_end},
@@ -7623,6 +7679,119 @@ static void cmd_flush_status_line(void *p)
     mp_msg_flush_status_line(mpctx->log, cmd->args[0].v.b);
 }
 
+
+static void cmd_seek_preview_attach_vtt(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    const char *vtt = cmd->args[0].v.s;
+    if (!mpctx->seek_preview)
+        mpctx->seek_preview = mp_seek_preview_init(NULL);
+    if (!mpctx->seek_preview || !vtt) {
+        cmd->success = false;
+        return;
+    }
+    size_t count = mp_seek_preview_attach_vtt(mpctx->seek_preview, vtt, strlen(vtt));
+    cmd->result.format = MPV_FORMAT_INT64;
+    cmd->result.u.int64 = (int64_t)count;
+}
+
+static void cmd_seek_preview_store_tile(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    double ts = cmd->args[0].v.d;
+    int width = cmd->args[1].v.i;
+    int height = cmd->args[2].v.i;
+    const char *payload = cmd->args[3].v.s;
+    if (!mpctx->seek_preview)
+        mpctx->seek_preview = mp_seek_preview_init(NULL);
+    if (!mpctx->seek_preview || width <= 0 || height <= 0 || !payload) {
+        cmd->success = false;
+        return;
+    }
+    mpvx_status_t st = mp_seek_preview_store_tile(
+        mpctx->seek_preview, ts, (uint32_t)width, (uint32_t)height,
+        (const uint8_t *)payload, strlen(payload));
+    cmd->success = (st == MPVX_OK);
+}
+
+static void cmd_seek_preview_request(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    double ts = cmd->args[0].v.d;
+    if (!mpctx->seek_preview)
+        mpctx->seek_preview = mp_seek_preview_init(NULL);
+    if (!mpctx->seek_preview) {
+        cmd->success = false;
+        return;
+    }
+
+    bool is_network = mpctx->demuxer ? mpctx->demuxer->is_network : false;
+    bool in_cache = false;
+    if (mpctx->demuxer) {
+        struct demux_reader_state state;
+        demux_get_reader_state(mpctx->demuxer, &state);
+        if (state.ts_info.duration > 0 && mpctx->playback_pts != MP_NOPTS_VALUE &&
+            ts >= mpctx->playback_pts && ts <= mpctx->playback_pts + state.ts_info.duration) {
+            in_cache = true;
+        }
+    }
+
+    mpvx_preview_result_t pr;
+    memset(&pr, 0, sizeof(pr));
+    mpvx_status_t st = mp_seek_preview_on_hover(mpctx->seek_preview, ts, is_network, in_cache, &pr);
+    if (st != MPVX_OK) {
+        cmd->success = false;
+        return;
+    }
+
+    static const char *const tier_names[] = {
+        "skipped", "ram-hit", "storyboard", "demux-cache", "worker"
+    };
+    int tid = (pr.tier >= 0 && pr.tier <= 4) ? (int)pr.tier : 0;
+
+    struct mpv_node *res = &cmd->result;
+    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_string(res, "tier", tier_names[tid]);
+    node_map_add_int64(res, "tier-id", tid);
+    node_map_add_int64(res, "bucket", (int64_t)pr.bucket);
+    node_map_add_int64(res, "x", (int64_t)pr.x);
+    node_map_add_int64(res, "y", (int64_t)pr.y);
+    node_map_add_int64(res, "width", (int64_t)pr.width);
+    node_map_add_int64(res, "height", (int64_t)pr.height);
+    node_map_add_int64(res, "byte-len", (int64_t)pr.byte_len);
+    node_map_add_double(res, "timestamp", ts);
+}
+
+static void cmd_mpvx_update_url(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    const char *new_url = cmd->args[0].v.s;
+    if (!new_url || !new_url[0]) {
+        cmd->success = false;
+        return;
+    }
+
+    /* Persist on this player's mpvx-stream-url option. */
+    m_config_set_option_cli(mpctx->mconfig, bstr0("mpvx-stream-url"), bstr0(new_url), 0);
+
+    /* If a file is actively playing, hot-swap the URL preserving current playback PTS. */
+    if (mpctx->filename) {
+        void *tmp = talloc_new(NULL);
+        double pts = mpctx->playback_pts;
+        char *cmd_str = (pts != MP_NOPTS_VALUE && pts >= 0)
+            ? talloc_asprintf(tmp, "loadfile \"%s\" replace -1 start=%.3f", new_url, pts)
+            : talloc_asprintf(tmp, "loadfile \"%s\" replace", new_url);
+        struct mp_cmd *load_cmd = mp_input_parse_cmd(mpctx->input, bstr0(cmd_str), "mpvx-update-url");
+        if (load_cmd)
+            mp_input_queue_cmd(mpctx->input, load_cmd);
+        talloc_free(tmp);
+    }
+}
+
 static void cmd_notify_property(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -8207,6 +8376,14 @@ const struct mp_cmd_def mp_cmds[] = {
     { "flush-status-line", cmd_flush_status_line, { {"clear", OPT_BOOL(v.b)} } },
 
     { "notify-property", cmd_notify_property, { {"property", OPT_STRING(v.s)} } },
+    { "seek-preview-attach-vtt", cmd_seek_preview_attach_vtt, { {"vtt", OPT_STRING(v.s)} } },
+    { "seek-preview-store-tile", cmd_seek_preview_store_tile, {
+          {"timestamp", OPT_DOUBLE(v.d)},
+          {"width", OPT_INT(v.i)},
+          {"height", OPT_INT(v.i)},
+          {"data", OPT_STRING(v.s)} } },
+    { "seek-preview-request", cmd_seek_preview_request, { {"timestamp", OPT_DOUBLE(v.d)} } },
+    { "mpvx-update-url", cmd_mpvx_update_url, { {"url", OPT_STRING(v.s)} } },
 
     {0}
 };

@@ -66,6 +66,7 @@
 #include "video/out/vo.h"
 
 #include "core.h"
+#include "seek_preview_native.h"
 #include "client.h"
 #include "command.h"
 #include "screenshot.h"
@@ -191,6 +192,8 @@ void mp_destroy(struct MPContext *mpctx)
 
     command_uninit(mpctx);
     disc_nav_destroy(mpctx);
+    mp_seek_preview_uninit(mpctx->seek_preview);
+    mpctx->seek_preview = NULL;
 
     mp_clients_destroy(mpctx);
 
@@ -302,6 +305,7 @@ struct MPContext *mp_create(void)
     mpctx->statusline = mp_log_new(mpctx, mpctx->log, "!statusline");
 
     mpctx->stats = stats_ctx_create(mpctx, mpctx->global, "main");
+    mpctx->seek_preview = mp_seek_preview_init(NULL);
 
     // Create the config context and register the options
     mpctx->mconfig = m_config_new(mpctx, mpctx->log, &mp_opt_root);
