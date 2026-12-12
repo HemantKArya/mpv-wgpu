@@ -191,7 +191,6 @@ download_extract "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-
   cd "$WORK/mbedtls"
   python3 scripts/config.py set MBEDTLS_THREADING_C
   python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
-  python3 scripts/config.py set MBEDTLS_PLATFORM_DEV_RANDOM '"/dev/urandom"'
 )
 cmake -S "$WORK/mbedtls" -B "$WORK/mbedtls/build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
