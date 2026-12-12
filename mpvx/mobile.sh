@@ -94,9 +94,9 @@ fetch libass https://github.com/libass/libass/releases/download/0.17.3/libass-0.
 build_dep freetype -Dharfbuzz=disabled -Dbrotli=disabled -Dbzip2=disabled -Dpng=disabled -Dzlib=internal
 build_dep fribidi -Ddocs=false -Dtests=false -Dbin=false
 build_dep harfbuzz -Dtests=disabled -Dutilities=disabled -Dglib=disabled -Dfreetype=enabled
-ass_args=()
+ass_args=(-Drequire-system-font-provider=false -Dfontconfig=disabled)
 if [[ $cpu == x86* && $system == android ]]; then ass_args+=(-Dasm=disabled); fi
-build_dep libass "${ass_args[@]}" -Drequire-system-font-provider=false -Dfontconfig=disabled
+build_dep libass "${ass_args[@]}"
 if [[ ! -d pl ]]; then
     git clone --filter=blob:none https://github.com/haasn/libplacebo.git pl
     git -C pl checkout ac109d5af25577ad7deaab275ca7db73962e3112
