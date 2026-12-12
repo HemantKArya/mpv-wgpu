@@ -1,0 +1,218 @@
+name: mpvx builds
+on:
+  workflow_dispatch:
+  push:
+    tags: ["mpvx-*"]
+    branches: [prexa, master, main]
+  pull_request:
+    branches: [prexa, master, main]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      PKG_CONFIG_PATH: /opt/mpvx/lib/pkgconfig
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates rustc golang-go build-essential pkg-config meson ninja-build nasm python3-jinja2 libcurl4-openssl-dev libssl-dev libxml2-dev zlib1g-dev libass-dev libunibreak-dev libx11-dev libxext-dev libxrandr-dev libxss-dev libxpresent-dev libxinerama-dev libxkbcommon-dev libxfixes-dev libegl-dev libgl-dev libluajit-5.1-dev xvfb xauth libvulkan-dev libpulse-dev libasound2-dev ffmpeg
+      - uses: actions/checkout@v5
+      - run: bash mpvx/deps.sh
+      - run: |
+          meson setup build -Dmpvx=true -Dlibcurl=enabled -Dbuildtype=release -Dtests=true
+          ninja -C build
+          bash mpvx/check.sh
+          python3 mpvx/test-hls.py --dash --slowdown
+          ffmpeg -loglevel error -f lavfi -i testsrc2=s=320x180:rate=24 -t 2 -c:v libx264 -movflags faststart build/wg.mp4
+          export MPVX_PLAYER="$PWD/build/mpv" MPVX_FIXTURE="$PWD/build/wg.mp4"
+          (cd mpvx/tunnel && LD_LIBRARY_PATH=/opt/mpvx/lib go test -race -buildvcs=false -timeout 45s .)
+          bash mpvx/package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-linux-cli
+          path: dist/*cli*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-linux-sdk
+          path: dist/*sdk*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+  cross-policy:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android, aarch64-apple-ios, x86_64-pc-windows-gnu]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup target add ${{ matrix.target }}
+          rustc --target ${{ matrix.target }} --edition=2021 --crate-type=lib --emit=obj -O -Cpanic=abort -Crelocation-model=pic mpvx/policy.rs -o policy.o
+  windows:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [win64, winarm64]
+        variant: [gpl, lgpl]
+    container:
+      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/${{ matrix.target }}-${{ matrix.variant }}:latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./ci/build-mingw64-full.sh
+        env:
+          CONTAINER_ID: ${{ job.container.id }}
+          MPVX_BUILD: "1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-${{ matrix.target }}-${{ matrix.variant }}-cli
+          path: artifact/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-${{ matrix.target }}-${{ matrix.variant }}-sdk
+          path: artifact-libmpv/
+  mobile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: aarch64-linux-android}
+          - {os: ubuntu-24.04, target: armv7-linux-androideabi}
+          - {os: ubuntu-24.04, target: i686-linux-android}
+          - {os: ubuntu-24.04, target: x86_64-linux-android}
+          - {os: macos-15, target: aarch64-apple-ios}
+          - {os: macos-15, target: aarch64-apple-ios-sim}
+          - {os: macos-15, target: x86_64-apple-ios}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: mpvx/tunnel/go.mod
+          cache-dependency-path: mpvx/tunnel/go.sum
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm ninja-build pkg-config
+      - if: runner.os == 'macOS'
+        run: brew install nasm ninja pkgconf
+      - run: |
+          rustup target add "${{ matrix.target }}"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install meson jinja2 jsonschema
+          bash mpvx/mobile.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-${{ matrix.target }}
+          path: dist/mpvx-*.tar.gz
+          if-no-files-found: error
+  xcframework:
+    needs: mobile
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: mpvx-*apple-ios*
+          path: inputs
+      - run: |
+          for dir in inputs/*; do
+            tar xzf "$dir"/*.tar.gz -C "$dir"
+          done
+          device=inputs/mpvx-aarch64-apple-ios/sdk
+          arm=inputs/mpvx-aarch64-apple-ios-sim/sdk
+          intel=inputs/mpvx-x86_64-apple-ios/sdk
+          mkdir -p frameworks wg-headers
+          cp "$device/libmpvxwg.h" wg-headers/
+          for lib in libmpvx libmpvxwg; do
+            lipo -create "$arm/$lib.a" "$intel/$lib.a" -output "$lib-sim.a"
+            headers="$device/include"
+            if [[ $lib == libmpvxwg ]]; then headers=wg-headers; fi
+            xcodebuild -create-xcframework -library "$device/$lib.a" -headers "$headers" \
+              -library "$lib-sim.a" -headers "$headers" -output "frameworks/$lib.xcframework"
+          done
+          cp "$device"/LICENSE* "$device/Copyright" frameworks/
+          ditto -c -k --keepParent frameworks mpvx-ios.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-ios-frameworks
+          path: mpvx-ios.zip
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: mpvx/tunnel/go.mod
+          cache-dependency-path: mpvx/tunnel/go.sum
+      - run: |
+          brew install meson ninja pkgconf libass libplacebo ffmpeg-full curl luajit
+          export PKG_CONFIG_PATH="$(brew --prefix ffmpeg-full)/lib/pkgconfig:$(brew --prefix curl)/lib/pkgconfig"
+          pkg-config --atleast-version=62.12.102 libavformat
+          meson setup build --buildtype=release -Dlibmpv=true -Dmpvx=true -Dlibcurl=enabled -Dcocoa=enabled
+          meson compile -C build
+          build/mpv --no-config --version
+          meson compile -C build macos-bundle
+          mkdir -p sdk/include/mpv
+          cp include/mpv/*.h mpvx/preview.h sdk/include/mpv/
+          cp -P build/libmpv*.dylib LICENSE* Copyright sdk/
+          (cd mpvx/tunnel && go build -trimpath -buildmode=c-shared -o ../../sdk/libmpvxwg.dylib .)
+          tar czf sdk.tar.gz sdk
+          tar czf cli.tar.gz -C build mpv mpv.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-${{ matrix.os }}
+          path: "*.tar.gz"
+  tunnel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: mpvx/tunnel/go.mod
+          cache-dependency-path: mpvx/tunnel/go.sum
+      - working-directory: mpvx/tunnel
+        run: |
+          go test -race -timeout 45s .
+          go build -trimpath -buildmode=c-shared -ldflags="-s -w" -o libmpvxwg.so .
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix
+          GOOS=windows CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc go build -trimpath -buildmode=c-shared -ldflags="-s -w" -o mpvxwg.dll .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvx-wireguard-x64
+          path: |
+            mpvx/tunnel/*.so
+            mpvx/tunnel/*.dll
+            mpvx/tunnel/*.h
+  release-files:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mpvx-')
+    needs: [linux, windows, mobile, xcframework, macos, tunnel, cross-policy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: packages
+      - run: |
+          mkdir release
+          for dir in packages/mpvx-*; do
+            tar -czf "release/$(basename "$dir").tar.gz" -C "$dir" .
+          done
+          git archive --format=tar.gz --prefix=mpvx/ HEAD >release/source.tar.gz
+          cp mpvx/README.md LICENSE* Copyright release/
+          cp -r mpvx/results release/
+          cd release
+          sha256sum *.tar.gz >SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release/
+          if-no-files-found: error

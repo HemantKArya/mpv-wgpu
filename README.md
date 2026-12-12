@@ -1,85 +1,231 @@
-# mpvx — Rust-Accelerated Engine & Native Extensions for mpv
+# mpvx for Prexa
 
-`mpvx` extends [mpv-player/mpv](https://github.com/mpv-player/mpv) with six modular Rust crates compiled into a single panic-safe C11 static library (`libmpvx_core.a`) and linked directly into `mpv` and `libmpv`. It replaces legacy C subsystems prone to network stalls, memory-safety bugs, allocator contention, and IPC head-of-line blocking while preserving 100% of upstream `mpv`'s native video outputs (`vo_gpu_next`, `libplacebo`, Vulkan/D3D11/Metal/Wayland), hardware decoders, FFmpeg demuxers, `libass`, and public `libmpv` C API.
+A libmpv fork with Rust retry and buffering policies, opt-in HLS and DASH
+adaptation, and optional embedded WireGuard for HTTP playback.
 
-## Architecture Overview
+[Build and integrate](mpvx/README.md) ? [Startup comparisons](mpvx/results/README.md) ? [Release checks](mpvx/RELEASE.md)
 
-| Component | Language | Purpose |
-| :--- | :--- | :--- |
-| `mpv/` | C11 | Drop-in upstream C11 bridges (`stream_mpvx.c`, `cookies_rust.c`, `af_scaletempo2_rust.c`, `filter_regex_rust.c`), zero-Lua native `seek_preview_native.c`, and Meson integration patch |
-| `mpvx-core/` | Rust | Static library (`libmpvx_core.a`) exporting a panic-safe C11 FFI (`include/mpvx.h`) backed by a shared multi-threaded Tokio runtime |
-| `mpv-net/` | Rust | Async Tokio/reqwest HTTP/2 + HTTP/3 streamer, native proxy/VPN VOD recovery, HLS/DASH ABR controller, and AES-128-CBC/CTR decryption |
-| `mpv-cache/` | Rust | Cache-line-aligned sharded packet freelist, CRC32-verified ring disk spool cache, and native 4-tier hover seek-preview engine |
-| `mpv-audio/` | Rust | Wait-free cache-padded SPSC audio ring buffer and AVX2/NEON SIMD-accelerated WSOLA time-stretch DSP (`scaletempo2`, 1–16 channels) |
-| `mpv-parse/` | Rust | Memory-safe bounded-depth JSON, Netscape cookie, M3U/PLS playlist, mpv EDL, Matroska EBML VINT, and `$O(n)$` ReDoS-proof regex parsers |
-| `mpv-ipc/` | Rust | Multi-client async JSON IPC server with per-client bounded `mpsc` backpressure and automatic stalled-client eviction |
+Enable with `-Dmpvx=true -Dlibcurl=enabled`. The upstream README follows.
 
-## Key Upgrades Over Legacy mpv
+![mpv logo](https://raw.githubusercontent.com/mpv-player/mpv.io/master/source/images/mpv-logo-128.png)
 
-### 1. Resilient Networking, Proxy & VPN Support (`mpv-net`)
-- **Full Error Taxonomy & Recovery**: Classifies `DnsFailure`, `TlsError`, `Timeout`, `ConnectionReset`, `PrematureEof`, `RateLimited` (`429`), `HttpTransient` (`5xx`), `RangeNotSatisfiable` (`416`), and `Http3Transport` faults. Retries transient errors with decorrelated jitter backoff, honors `Retry-After`, and transparently resumes from the exact byte offset via `Range: bytes=<offset>-`.
-- **Proxy & VPN VOD Safeguard**: When a proxy or VPN middlebox re-chunks responses (`Transfer-Encoding: chunked`) and strips `Content-Length` or `Accept-Ranges`—causing legacy `mpv` to treat VOD as unseekable live TV—`ResilientHttpStream::open` automatically issues a 1-byte `Range: bytes=0-0` probe and parses `Content-Range` to restore exact file length and seekability while still classifying genuine chunked Live TV as non-seekable.
-- **HTTP transport**: Uses HTTP/2 when negotiated and HTTP/1.1 otherwise. Set `--mpvx-net-http3=yes` to try QUIC for direct HTTPS connections. The client falls back to TCP after a failed HTTP/3 connection. An explicit proxy always uses the TCP transport.
-- **Proxy routing**: Supports HTTP, HTTPS, SOCKS5, and SOCKS5h. The Rust API can inherit proxy environment variables when called with a null configuration. The libmpv bridge uses the player's `http-proxy` setting and defers to the existing libmpv backends when provider headers, cookies, or custom TLS settings are required.
-- **HLS quality**: `mpvx-abr-min-bitrate` and `mpvx-abr-max-bitrate` influence the initial HLS program, with low-latency and data-saver starting at the lowest eligible bitrate. The Rust adaptive bitrate controller is available as a library. Playback-driven rendition switching still needs a demux integration.
+# mpv
 
-### 2. Caching and seek previews
 
-- **Disk spool**: An opt-in temporary ring file for seekable HTTP streams. It uses independent logical and physical indexes and validates cached bytes with CRC32.
-- **Seek preview**: A file-scoped RAM tile cache and WebVTT cue index. The player can accept Base64 images and return the cached bytes through libmpv. A cache or worker tier returned by a preview request is a classification. An automatic decoder and remote sprite fetcher still need to be connected.
+* [External links](#external-links)
+* [Overview](#overview)
+* [System requirements](#system-requirements)
+* [Downloads](#downloads)
+* [Changelog](#changelog)
+* [Compilation](#compilation)
+* [Release cycle](#release-cycle)
+* [Bug reports](#bug-reports)
+* [Contributing](#contributing)
+* [License](#license)
+* [Contact](#contact)
 
-### 3. Lock-Free Audio, Safe Parsers & Bounded IPC (`mpv-audio`, `mpv-parse`, `mpv-ipc`)
-- **Audio DSP**: Wait-free cache-padded SPSC ring buffer plus AVX2/NEON SIMD WSOLA (`scaletempo2`) supporting 1–16 channels (mono, stereo, 5.1, 7.1).
-- **Safe Parsing**: Replaces fragile C string/binary/POSIX regex code with Rust bounds-checked parsers for JSON (with nesting depth limit), Netscape `cookies.txt`, M3U/PLS playlists, percent-framed mpv EDL, Matroska EBML VINT, and `$O(n)$` ReDoS-immune regex (`(?im)` parity).
-- **Async IPC**: Multi-client async JSON IPC server with bounded per-client queues and automatic eviction of frozen clients so slow consumers never stall playback.
 
-## Legacy C Modules Replaced & Upstream Symbol Parity
+## External links
 
-| Removed Legacy File | Rust-Backed Replacement | Exact Upstream Symbols Preserved |
-| :--- | :--- | :--- |
-| `audio/filter/af_scaletempo2_internals.c/.h` | `mpv/audio/filter/af_scaletempo2_rust.c` + `af_scaletempo2_internals.h` | `mp_scaletempo2_init`, `reset`, `destroy`, `get_latency`, `fill_input_buffer`, `set_final`, `fill_buffer`, `frames_available` |
-| `stream/cookies.c` | `mpv/stream/cookies_rust.c` | `cookies_lavf` |
-| `sub/filter_regex.c` | `mpv/sub/filter_regex_rust.c` | `const struct sd_filter_functions sd_filter_regex` |
-| Legacy HTTP/preview hacks | `mpv/stream/stream_mpvx.c` + `mpv/player/seek_preview_native.c` | Native C11 stream & 4-tier seek-preview controllers + `--seek-preview*` CLI options |
 
-## Verified Release Benchmarks & Test Results
+* [Wiki](https://github.com/mpv-player/mpv/wiki)
+* [User Scripts](https://github.com/mpv-player/mpv/wiki/User-Scripts)
+* [FAQ][FAQ]
+* [Manual](https://mpv.io/manual/master/)
 
-All **19/19** Rust workspace tests (unit, live CDN, authenticated proxy, chaos network, and 4-tier preview) and both C11 end-to-end FFI suites compile with zero warnings under `-std=c11 -Wall -Wextra -Werror` and pass:
 
-| Subsystem / Scenario | Measured Result (`--release`) |
-| :--- | :--- |
-| Live Apple CDN fMP4 (`HTTP/2.0`) | `57.5–87.8 ms` TTFB, `15.90–16.87 MB/s` (~135 Mbps) sustained |
-| Disk Spool vs. Cold CDN Range Seek | `184–226 µs` vs. `82.5–133.3 ms` (**448x–589x faster**, 100% byte-exact) |
-| Chaos Network Recovery | 100% CRC32 match across HTTP 429 + 503 + 3x mid-stream TCP drops |
-| Proxy / VPN Verification | MP4, MKV, WebM, MPEG-TS, and Live TV verified through Basic-Auth proxy; `Range:0-0` VOD recovery verified |
-| Sharded Packet Freelist (8 threads) | `4.94–6.70M ops/sec`, `0` leaked bytes |
-| Async CRC32 Disk Spool | `968–1,415 MB/s` writes, `28.6–58.0 µs` random seek avg |
-| Lock-Free SPSC Audio Ring | `155–332 MSamples/sec` across 2 threads (100% bit-exact) |
-| SIMD WSOLA (`scaletempo2` @ 1.5x) | 10s of 48kHz stereo in `73–88 ms` (**114x–136x real-time**) |
-| Native 4-Tier Hover Seek-Preview | `91 ns` Tier-1 RAM lookup avg, hard RAM cap enforced, real 280px JPEGs verified across MP4/MKV/WebM/TS |
-| ReDoS Regex `(a+)+b` (50,000 chars) | `0.098 ms` linear-time `$O(n)` |
-| Stripped GC-Linked C11 Footprint | **2.1–2.3 MB** (`-ffunction-sections -fdata-sections -Wl,--gc-sections` + `strip`) |
+## Overview
 
-## Building, Testing & Cross-Platform Releases
 
-### Local Rust & C11 Verification
-```bash
-RUSTFLAGS="--cfg reqwest_unstable" cargo test --release --workspace
-RUSTFLAGS="--cfg reqwest_unstable" cargo build --profile release-small -p mpvx-core
-```
+**mpv** is a free (as in freedom) media player for the command line. It supports
+a wide variety of media file formats, audio and video codecs, and subtitle types.
 
-### Full Upstream `mpv` + `libmpv` Build
-Requires FFmpeg (`libavcodec >= 60.31.102`), `libplacebo >= 7.387.0`, `libass`, Meson, Ninja, and Rust:
-```bash
-./scripts/setup_and_build.sh
-```
+There is a [FAQ][FAQ].
 
-### GitHub Actions Cross-Platform CI/CD
-Push to GitHub and tag a release (`git tag v0.1.0 && git push --tags`) or trigger **Actions → Release All Platforms** (`.github/workflows/release.yml`):
-- **Linux**: `mpvx-linux-x86_64.tar.gz`, `mpvx-linux-arm64.tar.gz` (`bin/mpv`, `lib/libmpv.so*`, `lib/libmpvx_core.a`, headers)
-- **macOS**: `mpvx-macos-arm64.tar.gz`, `mpvx-macos-x86_64.tar.gz` (`bin/mpv`, `lib/libmpv*.dylib`, `lib/libmpvx_core.a`, headers)
-- **Windows**: `mpvx-windows-x86_64.zip` (`bin/mpv.exe`, `bin/libmpv*.dll`, `lib/libmpvx_core.a`, headers)
-- **Android**: `mpvx-android-arm64-v8a.tar.gz`, `mpvx-android-armeabi-v7a.tar.gz`, `mpvx-android-x86_64.tar.gz` (`lib/libmpvx_core.a`, headers)
-- Every archive is automatically validated by `scripts/verify-archive.sh` against `config/expected-symbols.txt` and published with `SHA256SUMS.txt`.
+Releases can be found on the [release list][releases].
 
-See `docs/API_REFERENCE.md` for full C11 FFI documentation and `docs/INTERNALS_AND_CHANGELOG.md` for architecture internals and release notes.
+## System requirements
+
+- A not too ancient Linux (usually, only the latest releases of distributions
+  are actively supported), Windows 10 1607 or later, or macOS 10.15 or later.
+- A somewhat capable CPU. Hardware decoding might help if the CPU is too slow to
+  decode video in realtime, but must be explicitly enabled with the `--hwdec`
+  option.
+- A not too crappy GPU. mpv's focus is not on power-efficient playback on
+  embedded or integrated GPUs (for example, hardware decoding is not even
+  enabled by default). Low power GPUs may cause issues like tearing, stutter,
+  etc. On such GPUs, it's recommended to use `--profile=fast` for smooth playback.
+  The main video output uses shaders for video rendering and scaling,
+  rather than GPU fixed function hardware. On Windows, you might want to make
+  sure the graphics drivers are current. In some cases, ancient fallback video
+  output methods can help (such as `--vo=xv` on Linux), but this use is not
+  recommended or supported.
+
+mpv does not go out of its way to break on older hardware or old, unsupported
+operating systems, but development is not done with them in mind. Keeping
+compatibility with such setups is not guaranteed. If things work, consider it
+a happy accident.
+
+## Downloads
+
+
+For semi-official builds and third-party packages please see
+[mpv.io/installation](https://mpv.io/installation/).
+
+## Changelog
+
+
+There is no complete changelog; however, changes to the player core interface
+are listed in the [interface changelog][interface-changes].
+
+Changes to the C API are documented in the [client API changelog][api-changes].
+
+The [release list][releases] has a summary of most of the important changes
+on every release.
+
+Changes to the default key bindings are indicated in
+[restore-old-bindings.conf][restore-old-bindings].
+
+Changes to the default OSC bindings are indicated in
+[restore-osc-bindings.conf][restore-osc-bindings].
+
+## Compilation
+
+
+Compiling with full features requires development files for several
+external libraries. Mpv requires [meson](https://mesonbuild.com/index.html)
+to build. Meson can be obtained from your distro or PyPI.
+
+After creating your build directory (e.g. `meson setup build`), you can view a list
+of all the build options via `meson configure build`. You could also just simply
+look at the `meson_options.txt` file. Logs are stored in `meson-logs` within
+your build directory.
+
+Example:
+
+    meson setup build
+    meson compile -C build
+    meson install -C build
+
+For libplacebo, meson can use a git check out as a subproject for a convenient
+way to compile mpv if a sufficient libplacebo version is not easily available
+in the build environment. It will be statically linked with mpv. Example:
+
+    mkdir -p subprojects
+    git clone https://code.videolan.org/videolan/libplacebo.git --depth=1 --recursive subprojects/libplacebo
+
+Essential dependencies (incomplete list):
+
+- gcc or clang
+- X development headers (xlib, xrandr, xext, xscrnsaver, xpresent, libvdpau,
+  libGL, GLX, EGL, xv, ...)
+- Audio output development headers (libasound/ALSA, pulseaudio)
+- FFmpeg libraries (libavutil libavcodec libavformat libswscale libavfilter
+  and either libswresample or libavresample)
+- libplacebo
+- zlib
+- iconv (normally provided by the system libc)
+- libass (OSD, OSC, text subtitles)
+- Lua (optional, required for the OSC pseudo-GUI and youtube-dl integration)
+- libjpeg (optional, used for screenshots only)
+- uchardet (optional, for subtitle charset detection)
+- nvdec and vaapi libraries for hardware decoding on Linux (optional)
+
+Libass dependencies (when building libass):
+
+- gcc or clang, nasm on x86 and x86_64
+- fribidi, freetype, fontconfig development headers (for libass)
+- harfbuzz (required for correct rendering of combining characters, particularly
+  for correct rendering of non-English text on macOS, and Arabic/Indic scripts on
+  any platform)
+
+FFmpeg dependencies (when building FFmpeg):
+
+- gcc or clang, nasm on x86 and x86_64
+- OpenSSL or GnuTLS (have to be explicitly enabled when compiling FFmpeg)
+- libx264/libmp3lame/libfdk-aac if you want to use encoding (have to be
+  explicitly enabled when compiling FFmpeg)
+- For native DASH playback, FFmpeg needs to be built with --enable-libxml2
+  (although there are security implications, and DASH support has lots of bugs).
+- AV1 decoding support requires dav1d.
+- For good nvidia support on Linux, make sure nv-codec-headers is installed
+  and can be found by configure.
+
+Most of the above libraries are available in suitable versions on normal
+Linux distributions. For ease of compiling the latest git master of everything,
+you may wish to use the separately available build wrapper ([mpv-build][mpv-build])
+which first compiles FFmpeg libraries and libass, and then compiles the player
+statically linked against those.
+
+If you want to build a Windows binary, see [Windows compilation][windows_compilation].
+
+
+## Release cycle
+
+Once or twice a year, a release is cut off from the current development state
+and is assigned a 0.X.0 version number. No further maintenance is done, except
+in the event of security issues.
+
+The goal of releases is to make Linux distributions happy. Linux distributions
+are also expected to apply their own patches in case of bugs.
+
+Releases other than the latest release are unsupported and unmaintained.
+
+See the [release policy document][release-policy] for more information.
+
+## Bug reports
+
+
+Please use the [issue tracker][issue-tracker] provided by GitHub to send us bug
+reports or feature requests. Follow the template's instructions or the issue
+will likely be ignored or closed as invalid.
+
+Questions can be asked in the [discussions][discussions] or on IRC (see
+[Contact](#Contact) below).
+
+## Contributing
+
+
+Please read [contribute.md][contribute.md].
+
+For small changes you can just send us pull requests through GitHub. For bigger
+changes come and talk to us on IRC before you start working on them. It will
+make code review easier for both parties later on.
+
+You can check [the wiki](https://github.com/mpv-player/mpv/wiki/Stuff-to-do)
+or the [issue tracker](https://github.com/mpv-player/mpv/issues?q=is%3Aopen+is%3Aissue+label%3Ameta%3Afeature-request)
+for ideas on what you could contribute with.
+
+## License
+
+GPLv2 "or later" by default, LGPLv2.1 "or later" with `-Dgpl=false`.
+See [details.](https://github.com/mpv-player/mpv/blob/master/Copyright)
+
+## History
+
+This software is based on the MPlayer project. Before mpv existed as a project,
+the code base was briefly developed under the mplayer2 project. For details,
+see the [FAQ][FAQ].
+
+## Contact
+
+
+Most activity happens on the IRC channel and the GitHub issue tracker.
+
+- **GitHub issue tracker**: [issue tracker][issue-tracker] (report bugs here)
+- **Discussions**: [discussions][discussions]
+- **User IRC Channel**: `#mpv` on `irc.libera.chat`
+- **Developer IRC Channel**: `#mpv-devel` on `irc.libera.chat`
+
+[FAQ]: https://github.com/mpv-player/mpv/wiki/FAQ
+[releases]: https://github.com/mpv-player/mpv/releases
+[mpv-build]: https://github.com/mpv-player/mpv-build
+[issue-tracker]:  https://github.com/mpv-player/mpv/issues
+[discussions]: https://github.com/mpv-player/mpv/discussions
+[release-policy]: https://github.com/mpv-player/mpv/blob/master/DOCS/release-policy.md
+[windows_compilation]: https://github.com/mpv-player/mpv/blob/master/DOCS/compile-windows.md
+[interface-changes]: https://github.com/mpv-player/mpv/blob/master/DOCS/interface-changes.rst
+[api-changes]: https://github.com/mpv-player/mpv/blob/master/DOCS/client-api-changes.rst
+[restore-old-bindings]: https://github.com/mpv-player/mpv/blob/master/etc/restore-old-bindings.conf
+[restore-osc-bindings]: https://github.com/mpv-player/mpv/blob/master/etc/restore-osc-bindings.conf
+[contribute.md]: https://github.com/mpv-player/mpv/blob/master/DOCS/contribute.md
