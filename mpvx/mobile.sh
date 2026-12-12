@@ -41,11 +41,14 @@ case $target in
         if [[ $target = aarch64-apple-ios ]]; then sdk=iphoneos; min=-miphoneos-version-min=15.0; fi
         iosarch=${cpu/aarch64/arm64}
         export SDKROOT=$(xcrun --sdk "$sdk" --show-sdk-path)
-        # FriBidi's table generators run on the macOS build machine.
+        # FriBidi's table generators and FFmpeg's bin2c run on macOS.
         macos_sdk=$(xcrun --sdk macosx --show-sdk-path)
+        macos_clang=$(xcrun --sdk macosx --find clang)
+        printf '#!/bin/sh\nexec "%s" -isysroot "%s" "$@"\n' "$macos_clang" "$macos_sdk" > "$work/host-clang"
+        chmod +x "$work/host-clang"
         cat > native.ini <<NATIVE
 [binaries]
-c = ['$(xcrun --sdk macosx --find clang)', '-isysroot', '$macos_sdk']
+c = '$work/host-clang'
 NATIVE
         cross+=(--native-file="$work/native.ini")
         for bin in clang clang++; do
@@ -53,7 +56,8 @@ NATIVE
             chmod +x "$work/$bin"
         done
         export CC=$work/clang CXX=$work/clang++ AR=ar RANLIB=ranlib STRIP=strip NM=nm
-        extra=(--enable-securetransport --enable-videotoolbox --disable-audiotoolbox --sysroot="$SDKROOT")
+        extra=(--enable-securetransport --enable-videotoolbox --disable-audiotoolbox
+               --sysroot="$SDKROOT" --host-cc="$work/host-clang")
         ;;
     *) exit 2 ;;
 esac
