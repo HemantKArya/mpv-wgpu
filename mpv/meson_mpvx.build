@@ -13,6 +13,5 @@ if mpvx_opt.enabled()
     sources += files(
         'stream/stream_mpvx.c',
         'audio/filter/af_scaletempo2_rust.c',
-        'input/ipc_mpvx.c',
     )
 endif

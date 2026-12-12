@@ -2,11 +2,13 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
 #[cfg(unix)]
@@ -16,6 +18,7 @@ use tracing::{debug, warn};
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 const MAX_CONSECUTIVE_DROPS: u64 = 64;
+const MAX_IPC_CLIENTS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -30,6 +33,7 @@ pub enum IpcError {
 struct ClientHandle {
     tx: mpsc::Sender<String>,
     dropped_events: AtomicU64,
+    stop: watch::Sender<bool>,
 }
 
 pub type CommandHandler = Arc<dyn Fn(u64, String) + Send + Sync>;
@@ -39,6 +43,8 @@ pub type CommandHandler = Arc<dyn Fn(u64, String) + Send + Sync>;
 pub struct AsyncIpcServer {
     #[cfg(unix)]
     socket_path: PathBuf,
+    #[cfg(unix)]
+    socket_identity: (u64, u64),
     bound_addr: String,
     clients: Arc<RwLock<HashMap<u64, Arc<ClientHandle>>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -55,19 +61,27 @@ impl AsyncIpcServer {
 
         #[cfg(unix)]
         let (listener, bound_addr) = {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
-            }
             let _guard = rt.enter();
             let l = UnixListener::bind(&path)?;
             (l, path.to_string_lossy().into_owned())
+        };
+        #[cfg(unix)]
+        let socket_identity = {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            (metadata.dev(), metadata.ino())
         };
 
         #[cfg(not(unix))]
         let (listener, bound_addr) = {
             let bind_str = path.to_string_lossy();
-            let std_listener = if bind_str.parse::<std::net::SocketAddr>().is_ok() {
-                std::net::TcpListener::bind(bind_str.as_ref())?
+            let std_listener = if let Ok(addr) = bind_str.parse::<std::net::SocketAddr>() {
+                if !addr.ip().is_loopback() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "the IPC listener must bind to a loopback address",
+                    ).into());
+                }
+                std::net::TcpListener::bind(addr)?
             } else {
                 std::net::TcpListener::bind("127.0.0.1:0")?
             };
@@ -97,11 +111,16 @@ impl AsyncIpcServer {
                         let Ok((stream, _addr)) = accepted else {
                             continue;
                         };
+                        if clients_accept.read().len() >= MAX_IPC_CLIENTS {
+                            continue;
+                        }
                         let cid = next_id.fetch_add(1, Ordering::Relaxed);
                         let (tx, mut rx) = mpsc::channel::<String>(queue_cap);
+                        let (stop, mut stop_client) = watch::channel(false);
                         let handle = Arc::new(ClientHandle {
                             tx,
                             dropped_events: AtomicU64::new(0),
+                            stop,
                         });
                         clients_accept.write().insert(cid, handle);
                         debug!(client_id = cid, "IPC client connected");
@@ -109,6 +128,7 @@ impl AsyncIpcServer {
                         let (read_half, mut write_half) = stream.into_split();
                         let clients_cleanup = Arc::clone(&clients_accept);
                         let cmd_cb = Arc::clone(&on_command);
+                        let mut stop_server = shutdown_rx.clone();
 
                         // Writer task
                         let write_task = tokio::spawn(async move {
@@ -128,7 +148,14 @@ impl AsyncIpcServer {
                             let mut line = String::new();
                             loop {
                                 line.clear();
-                                match reader.read_line(&mut line).await {
+                                let mut bounded = (&mut reader).take((MAX_IPC_LINE_BYTES + 1) as u64);
+                                let received = tokio::select! {
+                                    biased;
+                                    _ = stop_server.wait_for(|stop| *stop) => break,
+                                    _ = stop_client.wait_for(|stop| *stop) => break,
+                                    received = bounded.read_line(&mut line) => received,
+                                };
+                                match received {
                                     Ok(0) | Err(_) => break,
                                     Ok(n) if n > MAX_IPC_LINE_BYTES => {
                                         warn!(client_id = cid, bytes = n, "IPC line exceeded limit; disconnecting");
@@ -154,6 +181,8 @@ impl AsyncIpcServer {
         Ok(Self {
             #[cfg(unix)]
             socket_path: path,
+            #[cfg(unix)]
+            socket_identity,
             bound_addr,
             clients,
             shutdown_tx,
@@ -205,7 +234,9 @@ impl AsyncIpcServer {
         if !stale.is_empty() {
             let mut guard = self.clients.write();
             for cid in stale {
-                guard.remove(&cid);
+                if let Some(client) = guard.remove(&cid) {
+                    let _ = client.stop.send(true);
+                }
             }
         }
     }
@@ -219,7 +250,11 @@ impl Drop for AsyncIpcServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.socket_path) {
+            if (metadata.dev(), metadata.ino()) == self.socket_identity {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
     }
 }
 
@@ -232,6 +267,26 @@ mod tests {
     #[cfg(unix)]
     use tokio::net::UnixStream;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn oversized_request_disconnects_without_waiting_for_newline() {
+        let sock_path = std::env::temp_dir().join(format!("mpvx-ipc-limit-{}.sock", std::process::id()));
+        let srv = AsyncIpcServer::start(
+            &tokio::runtime::Handle::current(),
+            &sock_path,
+            16,
+            Arc::new(|_, _| panic!("an oversized command must not be dispatched")),
+        ).unwrap();
+
+        #[cfg(unix)]
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        #[cfg(not(unix))]
+        let stream = TcpStream::connect(srv.bound_addr()).await.unwrap();
+        let (mut read, mut write) = stream.into_split();
+        let _ = write.write_all(&vec![b'x'; MAX_IPC_LINE_BYTES + 1]).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), read.read_u8()).await;
+        assert!(matches!(closed, Ok(Err(_))), "reader did not disconnect");
+    }
 
     #[tokio::test]
     async fn ipc_server_roundtrip_and_broadcast() {

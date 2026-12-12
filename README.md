@@ -6,7 +6,7 @@
 
 | Component | Language | Purpose |
 | :--- | :--- | :--- |
-| `mpv/` | C11 | Drop-in upstream C11 bridges (`stream_mpvx.c`, `cookies_rust.c`, `af_scaletempo2_rust.c`, `ipc_mpvx.c`, `filter_regex_rust.c`), zero-Lua native `seek_preview_native.c`, and Meson integration patch |
+| `mpv/` | C11 | Drop-in upstream C11 bridges (`stream_mpvx.c`, `cookies_rust.c`, `af_scaletempo2_rust.c`, `filter_regex_rust.c`), zero-Lua native `seek_preview_native.c`, and Meson integration patch |
 | `mpvx-core/` | Rust | Static library (`libmpvx_core.a`) exporting a panic-safe C11 FFI (`include/mpvx.h`) backed by a shared multi-threaded Tokio runtime |
 | `mpv-net/` | Rust | Async Tokio/reqwest HTTP/2 + HTTP/3 streamer, native proxy/VPN VOD recovery, HLS/DASH ABR controller, and AES-128-CBC/CTR decryption |
 | `mpv-cache/` | Rust | Cache-line-aligned sharded packet freelist, CRC32-verified ring disk spool cache, and native 4-tier hover seek-preview engine |
@@ -19,18 +19,14 @@
 ### 1. Resilient Networking, Proxy & VPN Support (`mpv-net`)
 - **Full Error Taxonomy & Recovery**: Classifies `DnsFailure`, `TlsError`, `Timeout`, `ConnectionReset`, `PrematureEof`, `RateLimited` (`429`), `HttpTransient` (`5xx`), `RangeNotSatisfiable` (`416`), and `Http3Transport` faults. Retries transient errors with decorrelated jitter backoff, honors `Retry-After`, and transparently resumes from the exact byte offset via `Range: bytes=<offset>-`.
 - **Proxy & VPN VOD Safeguard**: When a proxy or VPN middlebox re-chunks responses (`Transfer-Encoding: chunked`) and strips `Content-Length` or `Accept-Ranges`—causing legacy `mpv` to treat VOD as unseekable live TV—`ResilientHttpStream::open` automatically issues a 1-byte `Range: bytes=0-0` probe and parses `Content-Range` to restore exact file length and seekability while still classifying genuine chunked Live TV as non-seekable.
-- **VPN Tunnel-Flap & Protocol Downgrade**: Flushes stale pooled sockets on connection resets or timeouts, automatically downgrades HTTP/3 (QUIC/UDP) to HTTP/2/1.1 when UDP is blocked, and trusts OS/enterprise root CAs (`rustls-tls-native-roots`).
-- **Leak-Free Proxy Routing**: Supports `http://`, `https://`, `socks5://`, and `socks5h://` (remote DNS over proxy to prevent VPN/Tor DNS leaks), inherits `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`, matches IPv4/IPv6 CIDR subnets (`10.0.0.0/8`, `192.168.1.0/24`, `fc00::/7`) and domain suffixes, and redacts credentials in logs.
-- **Browser-Class Startup & ABR**: Uses persistent HTTP/2 multiplexing (`http2_adaptive_window`, 15s keep-alive, `tcp_nodelay`, `Accept-Encoding: identity` for Range safety), native HLS `#EXT-X-STREAM-INF` parsing, dual-EWMA + buffer-aware ABR switching, and hardware-accelerated AES-128-CBC (HLS) / AES-128-CTR (DASH CENC).
+- **HTTP transport**: Uses HTTP/2 when negotiated and HTTP/1.1 otherwise. Set `--mpvx-net-http3=yes` to try QUIC for direct HTTPS connections. The client falls back to TCP after a failed HTTP/3 connection. An explicit proxy always uses the TCP transport.
+- **Proxy routing**: Supports HTTP, HTTPS, SOCKS5, and SOCKS5h. The Rust API can inherit proxy environment variables when called with a null configuration. The libmpv bridge uses the player's `http-proxy` setting and defers to the existing libmpv backends when provider headers, cookies, or custom TLS settings are required.
+- **HLS quality**: `mpvx-abr-min-bitrate` and `mpvx-abr-max-bitrate` influence the initial HLS program, with low-latency and data-saver starting at the lowest eligible bitrate. The Rust adaptive bitrate controller is available as a library. Playback-driven rendition switching still needs a demux integration.
 
-### 2. High-Throughput Caching & Native Zero-Lua 4-Tier Hover Seek-Preview (`mpv-cache` + `mpv/player/seek_preview_native.c`)
-- **Sharded Packet Freelist**: 11 power-of-two size classes (`4 KiB`–`4 MiB`) across 64-byte cache-line-aligned shards with exact in-use/cached byte accounting.
-- **Indexed CRC32 Disk Spool**: Bounded ring-structured async disk file with an in-memory `BTreeMap` byte-offset index and CRC32 verification on every readback.
-- **Native 4-Tier Hover Seek-Preview (Zero Lua, Zero Double-Player)**: Exposed natively via `mp_seek_preview_*` (C11) and `mpvx_preview_*` (Rust FFI) with CLI flags `--seek-preview=auto|no`, `--seek-preview-size=64..640` (default `280`), `--seek-preview-cache=8..512` (default `160`), and `--seek-preview-network=auto|cached|no`:
-  1. **Tier 1 — Bounded RAM LRU Tile Cache**: Enforces both tile-count and hard RAM byte ceilings with sub-microsecond hover lookups.
-  2. **Tier 2 — WebVTT Storyboard Sprite Index**: Binary-searches `#xywh=x,y,w,h` cues for zero-decode thumbnails on HLS/DASH/VOD streams.
-  3. **Tier 3 — Demux / Disk-Spool Fast-Path**: Routes already-buffered timestamps directly to local keyframe decode with zero network I/O.
-  4. **Tier 4 — Latest-Hover-Wins Coalescing Worker**: Rapid scrubbing drops superseded timestamps immediately and respects `--seek-preview-network=cached`.
+### 2. Caching and seek previews
+
+- **Disk spool**: An opt-in temporary ring file for seekable HTTP streams. It uses independent logical and physical indexes and validates cached bytes with CRC32.
+- **Seek preview**: A file-scoped RAM tile cache and WebVTT cue index. The player can accept Base64 images and return the cached bytes through libmpv. A cache or worker tier returned by a preview request is a classification. An automatic decoder and remote sprite fetcher still need to be connected.
 
 ### 3. Lock-Free Audio, Safe Parsers & Bounded IPC (`mpv-audio`, `mpv-parse`, `mpv-ipc`)
 - **Audio DSP**: Wait-free cache-padded SPSC ring buffer plus AVX2/NEON SIMD WSOLA (`scaletempo2`) supporting 1–16 channels (mono, stereo, 5.1, 7.1).
@@ -44,7 +40,6 @@
 | `audio/filter/af_scaletempo2_internals.c/.h` | `mpv/audio/filter/af_scaletempo2_rust.c` + `af_scaletempo2_internals.h` | `mp_scaletempo2_init`, `reset`, `destroy`, `get_latency`, `fill_input_buffer`, `set_final`, `fill_buffer`, `frames_available` |
 | `stream/cookies.c` | `mpv/stream/cookies_rust.c` | `cookies_lavf` |
 | `sub/filter_regex.c` | `mpv/sub/filter_regex_rust.c` | `const struct sd_filter_functions sd_filter_regex` |
-| `input/ipc-unix.c` | `mpv/input/ipc_mpvx.c` | `mp_init_ipc`, `mp_uninit_ipc`, `mp_ipc_start_anon_client` |
 | Legacy HTTP/preview hacks | `mpv/stream/stream_mpvx.c` + `mpv/player/seek_preview_native.c` | Native C11 stream & 4-tier seek-preview controllers + `--seek-preview*` CLI options |
 
 ## Verified Release Benchmarks & Test Results

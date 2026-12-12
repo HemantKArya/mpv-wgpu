@@ -1019,6 +1019,9 @@ static const m_option_t mp_opts[] = {
 };
 
 static const struct MPOpts mp_default_opts = {
+    .seek_preview = 1,
+    .seek_preview_size = 280,
+    .seek_preview_cache = 160,
     .use_terminal = true,
     .msg_color = true,
     .softvol_max = 130,

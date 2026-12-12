@@ -50,6 +50,7 @@
 #include "misc/thread_tools.h"
 
 #include "stream/stream.h"
+#include "stream/network.h"
 #include "stream/stream_curl.h"
 
 #include "demux.h"
@@ -1086,6 +1087,16 @@ static void build_editions(demuxer_t *demuxer)
         MP_VERBOSE(demuxer, "Flattening track-based editions.\n");
         return;
     }
+    struct mp_network_opts *net = mp_get_config_group(NULL, demuxer->global,
+                                                     &mp_network_conf);
+    // Apply the mpvx policy to initial selection. FFmpeg still owns segment
+    // loading and rendition transitions during playback.
+    int64_t min_bitrate = net->mpvx_abr_min_bitrate;
+    int64_t max_bitrate = net->mpvx_abr_max_bitrate;
+    bool prefer_lowest = net->mpvx_abr_mode == 2 || net->mpvx_abr_mode == 3;
+    talloc_free(net);
+    if (max_bitrate > 0 && hls_bitrate >= 0)
+        hls_bitrate = MPMIN(max_bitrate, hls_bitrate);
 
     // Order programs by their id so the list is stable regardless of the order
     // lavf happened to discover them.
@@ -1165,20 +1176,22 @@ static void build_editions(demuxer_t *demuxer)
     if (selected < 0 && hls_bitrate >= 0) {
         int best = -1;
         int best_bitrate = 0;
-        bool best_ok = false;
+        int best_rank = -1;
         for (int n = 0; n < demuxer->num_editions; n++) {
             AVProgram *prog = progs[n];
             int bitrate = dict_get_decimal(prog->metadata, "variant_bitrate", 0);
             if (bitrate <= 0 || !nonempty[n])
                 continue;
-            bool ok = bitrate <= hls_bitrate;
-            if (best < 0 || (ok && !best_ok) ||
-                (ok && best_ok && bitrate > best_bitrate) ||
-                (!ok && !best_ok && bitrate < best_bitrate))
+            // Stay below the ceiling whenever possible. If every variant is
+            // above it, select the smallest available representation.
+            int rank = bitrate > hls_bitrate ? 0 : bitrate < min_bitrate ? 1 : 2;
+            bool lower = rank == 0 || (rank == 2 && prefer_lowest);
+            if (rank > best_rank || (rank == best_rank &&
+                (lower ? bitrate < best_bitrate : bitrate > best_bitrate)))
             {
                 best = n;
                 best_bitrate = bitrate;
-                best_ok = ok;
+                best_rank = rank;
             }
         }
         if (best >= 0)

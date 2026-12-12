@@ -127,7 +127,13 @@ pub fn parse_hls_master(playlist: &str, base_url: Option<&str>) -> Vec<MediaVari
             pending_bw = None;
             pending_res = (0, 0);
             pending_codecs.clear();
-            for part in attrs.split(',') {
+            let mut quoted = false;
+            for part in attrs.split(|c| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                c == ',' && !quoted
+            }) {
                 if let Some(v) = part.trim().strip_prefix("BANDWIDTH=") {
                     pending_bw = v.trim().parse::<u64>().ok();
                 } else if let Some(v) = part.trim().strip_prefix("RESOLUTION=") {

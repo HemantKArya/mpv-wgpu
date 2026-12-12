@@ -39,5 +39,7 @@ mpvx_status_t mp_seek_preview_on_hover(
     mpvx_preview_result_t *out_res
 );
 void mp_seek_preview_uninit(mp_seek_preview_ctx_t *ctx);
+int64_t mp_seek_preview_copy_tile(mp_seek_preview_ctx_t *ctx, double timestamp,
+                                  uint8_t *out, size_t capacity);
 
 #endif /* MPV_SEEK_PREVIEW_NATIVE_H */

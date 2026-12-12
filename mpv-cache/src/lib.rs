@@ -40,4 +40,32 @@ mod tests {
         assert!(out.iter().all(|&b| b == 0xAB));
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn temporary_spool_never_truncates_an_existing_file() {
+        let path = std::env::temp_dir().join(format!("mpvx-existing-{}.bin", std::process::id()));
+        tokio::fs::write(&path, b"keep me").await.unwrap();
+        assert!(AsyncDiskSpool::open_temporary(&path, 65536).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"keep me");
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spool_replaces_overlapping_offsets_and_evicts_on_wrap() {
+        let path = std::env::temp_dir().join(format!("mpvx-wrap-{}.bin", std::process::id()));
+        let mut spool = AsyncDiskSpool::open_temporary(&path, 64 * 1024).await.unwrap();
+        spool.write_chunk(0, &[1; 16 * 1024]).await.unwrap();
+        spool.write_chunk(8192, &[2; 16 * 1024]).await.unwrap();
+        spool.write_chunk(24576, &[3; 32 * 1024]).await.unwrap();
+        spool.write_chunk(57344, &[4; 16 * 1024]).await.unwrap();
+
+        let mut out = [0; 32];
+        assert_eq!(spool.read_at(0, &mut out).await.unwrap(), None);
+        for (offset, byte) in [(8192, 2), (24576, 3), (57344, 4)] {
+            assert_eq!(spool.read_at(offset, &mut out).await.unwrap(), Some(32));
+            assert_eq!(out, [byte; 32]);
+        }
+        drop(spool);
+        assert!(!path.exists());
+    }
 }

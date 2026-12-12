@@ -39,6 +39,8 @@ struct playlist_entry {
     int num_params;
 
     char *title;
+    double mpvx_resume_offset;
+    bool mpvx_resume_pending;
 
     // Used for unshuffling: the pl_index before it was shuffled. -1 => unknown.
     int original_index;

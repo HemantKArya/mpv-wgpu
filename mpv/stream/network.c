@@ -63,12 +63,9 @@ const struct m_sub_options mp_network_conf = {
         .useragent = "libmpv",
         .timeout = 60,
         .mpvx_net_enabled = true,
-        .mpvx_net_http3 = true,
         .mpvx_net_http2 = true,
         .mpvx_net_max_retries = 8,
-#if HAVE_LIBCURL || LIBAVFORMAT_VERSION_MAJOR >= 63
         .tls_verify = true,
-#endif
     },
 };
 

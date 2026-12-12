@@ -194,6 +194,9 @@ mpvx_preview_t *mpvx_preview_create(uint32_t max_dim, size_t max_tiles, size_t m
 size_t mpvx_preview_load_vtt(mpvx_preview_t *prev, const char *vtt_text, size_t len);
 mpvx_status_t mpvx_preview_put_tile(mpvx_preview_t *prev, double ts_secs, uint32_t w, uint32_t h, const uint8_t *data, size_t len);
 mpvx_status_t mpvx_preview_query(mpvx_preview_t *prev, double ts_secs, bool is_network, bool in_cache, mpvx_preview_result_t *out_res);
+/* Returns required size for NULL or short output, copied size on success,
+ * or a negative status. No bytes are written to a short buffer. */
+int64_t mpvx_preview_copy_tile(mpvx_preview_t *prev, double ts_secs, uint8_t *out, size_t capacity);
 void mpvx_preview_destroy(mpvx_preview_t *prev);
 
 #ifdef __cplusplus

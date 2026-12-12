@@ -1,5 +1,5 @@
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[repr(align(64))]
 struct CachePaddedAtomic(AtomicUsize);
@@ -13,9 +13,12 @@ pub struct SpscAudioRing {
     mask: usize,
     head: CachePaddedAtomic,
     tail: CachePaddedAtomic,
+    reading: AtomicBool,
+    writing: AtomicBool,
 }
 
-// SAFETY: SPSC discipline guarantees only one writer touches `tail` and one reader touches `head`.
+// SAFETY: The guards allow at most one operation on each end. Published
+// head/tail indices order access to the shared buffer between the two ends.
 unsafe impl Sync for SpscAudioRing {}
 unsafe impl Send for SpscAudioRing {}
 
@@ -31,6 +34,8 @@ impl SpscAudioRing {
             mask: cap - 1,
             head: CachePaddedAtomic(AtomicUsize::new(0)),
             tail: CachePaddedAtomic(AtomicUsize::new(0)),
+            reading: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
         }
     }
 
@@ -41,9 +46,9 @@ impl SpscAudioRing {
 
     #[inline]
     pub fn available_read(&self) -> usize {
+        let head = self.head.0.load(Ordering::Acquire);
         let tail = self.tail.0.load(Ordering::Acquire);
-        let head = self.head.0.load(Ordering::Relaxed);
-        tail.wrapping_sub(head)
+        tail.wrapping_sub(head).min(self.capacity())
     }
 
     #[inline]
@@ -53,6 +58,9 @@ impl SpscAudioRing {
 
     /// Push as many samples as fit without blocking; returns number of samples written.
     pub fn write(&self, samples: &[f32]) -> usize {
+        if self.writing.swap(true, Ordering::Acquire) {
+            return 0;
+        }
         let tail = self.tail.0.load(Ordering::Relaxed);
         let head = self.head.0.load(Ordering::Acquire);
         let free = self.capacity() - tail.wrapping_sub(head);
@@ -65,11 +73,15 @@ impl SpscAudioRing {
             }
         }
         self.tail.0.store(tail.wrapping_add(to_write), Ordering::Release);
+        self.writing.store(false, Ordering::Release);
         to_write
     }
 
     /// Pop up to `out.len()` samples without blocking; returns number of samples read.
     pub fn read(&self, out: &mut [f32]) -> usize {
+        if self.reading.swap(true, Ordering::Acquire) {
+            return 0;
+        }
         let head = self.head.0.load(Ordering::Relaxed);
         let tail = self.tail.0.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head);
@@ -82,6 +94,7 @@ impl SpscAudioRing {
             }
         }
         self.head.0.store(head.wrapping_add(to_read), Ordering::Release);
+        self.reading.store(false, Ordering::Release);
         to_read
     }
 }

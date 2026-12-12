@@ -1,5 +1,5 @@
 use crc32fast::Hasher as Crc32;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs::{File, OpenOptions};
@@ -17,6 +17,8 @@ pub enum SpoolError {
     },
     #[error("chunk larger than spool capacity")]
     OversizedChunk,
+    #[error("stream offset overflows")]
+    OffsetOverflow,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,30 +35,41 @@ pub struct AsyncDiskSpool {
     file: File,
     max_bytes: u64,
     write_cursor: u64,
-    used_bytes: u64,
     index: BTreeMap<u64, SpoolEntry>,
-    fifo_order: VecDeque<u64>,
+    physical_index: BTreeMap<u64, u64>,
 }
 
 impl AsyncDiskSpool {
     pub async fn open(path: impl AsRef<Path>, max_bytes: u64) -> Result<Self, SpoolError> {
-        let path_buf = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&path_buf)
-            .await?;
+        Self::open_file(path.as_ref(), max_bytes, false).await
+    }
+
+    pub async fn open_temporary(path: &Path, max_bytes: u64) -> Result<Self, SpoolError> {
+        Self::open_file(path, max_bytes, true).await
+    }
+
+    async fn open_file(path: &Path, max_bytes: u64, temporary: bool) -> Result<Self, SpoolError> {
+        let path_buf = path.to_path_buf();
+        let mut options = OpenOptions::new();
+        options.create_new(true).read(true).write(true);
+        #[cfg(windows)]
+        if temporary {
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let file = options.open(&path_buf).await?;
+        #[cfg(unix)]
+        if temporary {
+            tokio::fs::remove_file(&path_buf).await?;
+        }
 
         Ok(Self {
             path: path_buf,
             file,
             max_bytes: max_bytes.max(64 * 1024),
             write_cursor: 0,
-            used_bytes: 0,
             index: BTreeMap::new(),
-            fifo_order: VecDeque::new(),
+            physical_index: BTreeMap::new(),
         })
     }
 
@@ -69,29 +82,38 @@ impl AsyncDiskSpool {
             return Ok(());
         }
 
-        // Wrap ring cursor if chunk does not fit at tail.
-        if self.write_cursor + len > self.max_bytes {
+        let stream_end = stream_offset.checked_add(len).ok_or(SpoolError::OffsetOverflow)?;
+        if len > self.max_bytes - self.write_cursor {
             self.write_cursor = 0;
         }
         let target_start = self.write_cursor;
         let target_end = target_start + len;
 
-        // Evict any existing chunks whose physical file range overlaps [target_start, target_end).
-        while let Some(&oldest_key) = self.fifo_order.front() {
-            if let Some(entry) = self.index.get(&oldest_key) {
-                let e_start = entry.file_offset;
-                let e_end = e_start + entry.len as u64;
-                let overlaps = target_start < e_end && e_start < target_end;
-                let over_budget = self.used_bytes + len > self.max_bytes;
-                if overlaps || over_budget {
-                    let removed = self.index.remove(&oldest_key).unwrap();
-                    self.used_bytes = self.used_bytes.saturating_sub(removed.len as u64);
-                    self.fifo_order.pop_front();
-                } else {
-                    break;
-                }
-            } else {
-                self.fifo_order.pop_front();
+        // A previous entry may start before the new range and extend into it.
+        // The two indexes remain non-overlapping, so only the predecessor and
+        // entries starting inside each range need inspection.
+        if let Some((&start, &offset)) = self.physical_index.range(..target_start).next_back() {
+            if start + self.index[&offset].len as u64 > target_start {
+                self.remove(offset);
+            }
+        }
+        while let Some((_, &offset)) = self.physical_index.range(target_start..target_end).next() {
+            self.remove(offset);
+        }
+        if let Some((&offset, entry)) = self.index.range(..stream_offset).next_back() {
+            if offset + entry.len as u64 > stream_offset {
+                self.remove(offset);
+            }
+        }
+        while let Some((&offset, _)) = self.index.range(stream_offset..stream_end).next() {
+            self.remove(offset);
+        }
+        // Small writes must not grow the in-memory index without bound.
+        if self.index.len() >= 32_768 {
+            if let Some((_, &offset)) = self.physical_index.range(target_end..).next()
+                .or_else(|| self.physical_index.first_key_value())
+            {
+                self.remove(offset);
             }
         }
 
@@ -102,19 +124,16 @@ impl AsyncDiskSpool {
         self.file.seek(SeekFrom::Start(target_start)).await?;
         self.file.write_all(data).await?;
 
-        if let Some(prev) = self.index.insert(
+        self.index.insert(
             stream_offset,
             SpoolEntry {
                 file_offset: target_start,
                 len: data.len(),
                 crc32: checksum,
             },
-        ) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.len as u64);
-        }
-        self.fifo_order.push_back(stream_offset);
+        );
+        self.physical_index.insert(target_start, stream_offset);
         self.write_cursor = target_end;
-        self.used_bytes += len;
         Ok(())
     }
 
@@ -141,7 +160,7 @@ impl AsyncDiskSpool {
         crc.update(&chunk_buf);
         let actual = crc.finalize();
         if actual != entry.crc32 {
-            self.index.remove(&chunk_start);
+            self.remove(chunk_start);
             return Err(SpoolError::CorruptChunk {
                 stream_offset: chunk_start,
                 expected: entry.crc32,
@@ -157,5 +176,11 @@ impl AsyncDiskSpool {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn remove(&mut self, offset: u64) {
+        if let Some(entry) = self.index.remove(&offset) {
+            self.physical_index.remove(&entry.file_offset);
+        }
     }
 }

@@ -29,7 +29,7 @@ impl Default for StreamConfig {
             max_retries: 6,
             base_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(12),
-            enable_http3: true,
+            enable_http3: false,
             enable_http2: true,
             user_agent: "mpvx/0.1 (Rust HTTP/2+3)".to_string(),
             proxy: ProxyEngine::from_env().unwrap_or_default(),
@@ -60,7 +60,7 @@ pub struct ResilientHttpStream {
     url: String,
     cfg: StreamConfig,
     client: Client,
-    http3_disabled_after_fault: bool,
+    using_http3: bool,
     offset: u64,
     etag: Option<String>,
     pending: Bytes,
@@ -70,13 +70,24 @@ pub struct ResilientHttpStream {
 
 impl ResilientHttpStream {
     pub async fn open(url: String, cfg: StreamConfig) -> Result<Self, NetError> {
-        url::Url::parse(&url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
-        let client = Self::build_client(&cfg, &url, cfg.enable_http3)?;
+        let parsed = url::Url::parse(&url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(NetError::InvalidUrl("expected HTTP or HTTPS".into()));
+        }
+        let use_http3 = cfg.enable_http3 && parsed.scheme() == "https" && !cfg.proxy.is_configured();
+        let (client, using_http3) = if use_http3 {
+            match Self::build_client(&cfg, true) {
+                Ok(client) => (client, true),
+                Err(_) => (Self::build_client(&cfg, false)?, false),
+            }
+        } else {
+            (Self::build_client(&cfg, false)?, false)
+        };
         let mut s = Self {
             url,
             cfg,
             client,
-            http3_disabled_after_fault: false,
+            using_http3,
             offset: 0,
             etag: None,
             pending: Bytes::new(),
@@ -93,16 +104,19 @@ impl ResilientHttpStream {
                 s.stats.content_length = Some(total);
                 s.stats.seekable = true;
                 s.stats.proxy_range_recovered = true;
-                debug!(url = %s.url, total, "recovered VOD length & seekability via Range:0-0 probe");
+                debug!(total, "recovered VOD length & seekability via Range:0-0 probe");
             }
         }
         Ok(s)
     }
 
-    fn build_client(cfg: &StreamConfig, target_url: &str, allow_h3: bool) -> Result<Client, NetError> {
+    fn build_client(cfg: &StreamConfig, use_http3: bool) -> Result<Client, NetError> {
         let mut builder = Client::builder()
             .connect_timeout(cfg.connect_timeout)
             .user_agent(&cfg.user_agent)
+            .no_proxy()
+            .no_gzip()
+            .no_brotli()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
@@ -111,16 +125,18 @@ impl ResilientHttpStream {
             .http2_keep_alive_interval(Some(Duration::from_secs(15)))
             .http2_keep_alive_while_idle(true);
 
-        if let Some(proxy_str) = cfg.proxy.resolve_for(target_url) {
-            let proxy = reqwest::Proxy::all(proxy_str)
-                .map_err(|e| NetError::ProxyError(e.to_string()))?;
-            builder = builder.proxy(proxy);
-        } else {
-            // Explicitly bypass ambient proxy if NO_PROXY matched
-            builder = builder.no_proxy();
+        if cfg.proxy.is_configured() {
+            // Reevaluate the bypass policy for every request, including redirects.
+            let policy = cfg.proxy.clone();
+            builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+                policy.resolve_for(url.as_str()).map(ToOwned::to_owned)
+            }));
         }
 
-        if !cfg.enable_http2 && !allow_h3 {
+        if use_http3 {
+            builder = builder.http3_prior_knowledge()
+                .redirect(reqwest::redirect::Policy::none());
+        } else if !cfg.enable_http2 {
             builder = builder.http1_only();
         }
 
@@ -128,19 +144,22 @@ impl ResilientHttpStream {
     }
 
     fn rebuild_fresh_client(&mut self) -> Result<(), NetError> {
-        let allow_h3 = self.cfg.enable_http3 && !self.http3_disabled_after_fault;
-        self.client = Self::build_client(&self.cfg, &self.url, allow_h3)?;
+        self.client = Self::build_client(&self.cfg, self.using_http3)?;
         Ok(())
     }
 
-    fn parse_content_range_total(resp: &Response) -> Option<u64> {
-        let cr = resp.headers().get(header::CONTENT_RANGE)?.to_str().ok()?;
-        // Format: "bytes 0-0/123456" or "bytes 16-100/123456"
-        let total_part = cr.split('/').nth(1)?.trim();
-        if total_part == "*" {
+    fn content_range(resp: &Response) -> Option<(u64, u64, Option<u64>)> {
+        let value = resp.headers().get(header::CONTENT_RANGE)?.to_str().ok()?;
+        let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+        let (start, end) = range.split_once('-')?;
+        let start = start.parse().ok()?;
+        let end = end.parse().ok()?;
+        let span = u64::checked_sub(end, start)?.checked_add(1)?;
+        let total = if total == "*" { None } else { Some(total.parse().ok()?) };
+        if total.is_some_and(|n| end >= n) || resp.content_length().is_some_and(|n| n != span) {
             return None;
         }
-        total_part.parse::<u64>().ok()
+        Some((start, end, total))
     }
 
     async fn probe_range_total_size(&self) -> Result<Option<u64>, NetError> {
@@ -149,17 +168,19 @@ impl ResilientHttpStream {
             .get(&self.url)
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::RANGE, "bytes=0-0");
+        if self.using_http3 {
+            req = req.version(Version::HTTP_3);
+        }
         for (k, v) in &self.cfg.custom_headers {
             req = req.header(k.as_str(), v.as_str());
         }
         let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req.send()).await else {
             return Ok(None);
         };
-        if resp.status().as_u16() == 206 {
-            Ok(Self::parse_content_range_total(&resp))
-        } else {
-            Ok(None)
-        }
+        Ok(match (resp.status().as_u16(), Self::content_range(&resp)) {
+            (206, Some((0, 0, total))) => total,
+            _ => None,
+        })
     }
 
     fn parse_retry_after(resp: &Response) -> Option<Duration> {
@@ -177,6 +198,9 @@ impl ResilientHttpStream {
                 .client
                 .get(&self.url)
                 .header(header::ACCEPT_ENCODING, "identity");
+            if self.using_http3 {
+                req = req.version(Version::HTTP_3);
+            }
             for (k, v) in &self.cfg.custom_headers {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -187,7 +211,20 @@ impl ResilientHttpStream {
                 }
             }
 
-            let resp_res = tokio::time::timeout(self.cfg.connect_timeout, req.send()).await;
+            let timeout = if self.using_http3 {
+                self.cfg.connect_timeout.min(Duration::from_secs(2))
+            } else {
+                self.cfg.connect_timeout
+            };
+            let resp_res = tokio::time::timeout(timeout, req.send()).await;
+            if self.using_http3 && match &resp_res {
+                Ok(Ok(resp)) => resp.status().is_redirection(),
+                _ => true,
+            } {
+                self.using_http3 = false;
+                self.rebuild_fresh_client()?;
+                continue;
+            }
             let err = match resp_res {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
@@ -195,15 +232,29 @@ impl ResilientHttpStream {
                     if let Some(status_err) = NetError::classify_status(status, retry_after, offset) {
                         status_err
                     } else {
+                        let range = Self::content_range(&resp);
+                        let total = range.and_then(|(_, _, total)| total);
+                        let etag = resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok());
+                        if (offset > 0 && status != 206)
+                            || (status == 206 && !range.is_some_and(|(start, _, _)| start == offset))
+                            || (offset > 0 && self.stats.content_length.zip(total).is_some_and(|(a, b)| a != b))
+                            || (offset > 0 && self.etag.as_deref().zip(etag).is_some_and(|(a, b)| a != b))
+                            || resp.headers().get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes() != b"identity")
+                        {
+                            return Err(NetError::InvalidRangeResponse { offset });
+                        }
                         self.stats.active_http_version = match resp.version() {
+                            Version::HTTP_10 => 10,
                             Version::HTTP_3 => 30,
                             Version::HTTP_2 => 20,
                             _ => 11,
                         };
                         if offset == 0 {
-                            self.stats.content_length = resp
-                                .content_length()
-                                .or_else(|| Self::parse_content_range_total(&resp));
+                            self.stats.content_length = if status == 206 {
+                                total
+                            } else {
+                                resp.content_length()
+                            };
                             self.stats.seekable = resp
                                 .headers()
                                 .get(header::ACCEPT_RANGES)
@@ -211,21 +262,17 @@ impl ResilientHttpStream {
                                 .map(|v| v.eq_ignore_ascii_case("bytes"))
                                 .unwrap_or(false)
                                 || status == 206;
-                            self.etag = resp
-                                .headers()
-                                .get(header::ETAG)
-                                .and_then(|v| v.to_str().ok())
-                                .map(ToOwned::to_owned);
+                            self.etag = etag.filter(|v| !v.starts_with("W/")).map(ToOwned::to_owned);
                         } else if status == 206 {
                             self.stats.seekable = true;
                             if self.stats.content_length.is_none() {
-                                self.stats.content_length = Self::parse_content_range_total(&resp);
+                                self.stats.content_length = total;
                             }
                         }
                         self.offset = offset;
                         self.pending = Bytes::new();
                         self.body = Some(Box::pin(resp.bytes_stream()));
-                        debug!(url = %self.url, offset, version = self.stats.active_http_version, "stream connected");
+                        debug!(offset, version = self.stats.active_http_version, "stream connected");
                         return Ok(());
                     }
                 }
@@ -233,11 +280,7 @@ impl ResilientHttpStream {
                 Err(_) => NetError::Timeout(self.cfg.connect_timeout),
             };
 
-            if err.should_downgrade_protocol() && !self.http3_disabled_after_fault {
-                warn!("HTTP/3 fault detected; downgrading to HTTP/2/1.1");
-                self.http3_disabled_after_fault = true;
-                self.rebuild_fresh_client()?;
-            } else if matches!(err, NetError::ConnectionReset(_) | NetError::Timeout(_) | NetError::DnsFailure(_)) {
+            if matches!(err, NetError::ConnectionReset(_) | NetError::Timeout(_) | NetError::DnsFailure(_)) {
                 // Flush stale pooled sockets on VPN tunnel flap or proxy reset
                 let _ = self.rebuild_fresh_client();
             }
@@ -267,6 +310,17 @@ impl ResilientHttpStream {
     }
 
     pub async fn seek(&mut self, offset: u64) -> Result<(), NetError> {
+        if let Some(length) = self.stats.content_length {
+            if offset == length {
+                self.offset = offset;
+                self.pending = Bytes::new();
+                self.body = None;
+                return Ok(());
+            }
+            if offset > length {
+                return Err(NetError::RangeNotSatisfiable { offset });
+            }
+        }
         if offset == self.offset && self.body.is_some() {
             return Ok(());
         }
@@ -277,6 +331,9 @@ impl ResilientHttpStream {
     /// Read up to `dst.len()` bytes, transparently recovering from mid-stream VPN/proxy resets or timeouts.
     pub async fn read(&mut self, dst: &mut [u8]) -> Result<usize, NetError> {
         if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.stats.content_length == Some(self.offset) {
             return Ok(0);
         }
 
@@ -315,12 +372,14 @@ impl ResilientHttpStream {
                 }
                 Ok(None) => {
                     if let Some(total) = self.stats.content_length {
-                        if self.offset < total && self.stats.seekable && midstream_retries < self.cfg.max_retries {
+                        if self.offset < total {
+                            if !self.stats.seekable || midstream_retries >= self.cfg.max_retries {
+                                return Err(NetError::PrematureEof { offset: self.offset, expected: Some(total) });
+                            }
                             warn!(offset = self.offset, total, "premature EOF detected; flushing pool and resuming via Range");
                             self.body = None;
                             let _ = self.rebuild_fresh_client();
                             self.stats.retry_count += 1;
-                            self.stats.reconnect_count += 1;
                             midstream_retries += 1;
                             let delay = compute_backoff(midstream_retries, self.cfg.base_backoff, self.cfg.max_backoff, None);
                             tokio::time::sleep(delay).await;
@@ -338,7 +397,6 @@ impl ResilientHttpStream {
                     }
                     midstream_retries += 1;
                     self.stats.retry_count += 1;
-                    self.stats.reconnect_count += 1;
                     let delay = compute_backoff(midstream_retries, self.cfg.base_backoff, self.cfg.max_backoff, None);
                     tokio::time::sleep(delay).await;
                 }
@@ -350,7 +408,6 @@ impl ResilientHttpStream {
                     }
                     midstream_retries += 1;
                     self.stats.retry_count += 1;
-                    self.stats.reconnect_count += 1;
                     let delay = compute_backoff(midstream_retries, self.cfg.base_backoff, self.cfg.max_backoff, None);
                     tokio::time::sleep(delay).await;
                 }

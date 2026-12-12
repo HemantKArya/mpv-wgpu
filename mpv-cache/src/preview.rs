@@ -43,7 +43,11 @@ impl SeekPreviewConfig {
         self.max_dim = self.max_dim.clamp(64, 640);
         self.max_tiles = self.max_tiles.clamp(8, 512);
         self.max_ram_bytes = self.max_ram_bytes.clamp(1024 * 1024, 128 * 1024 * 1024);
-        self.bucket_secs = self.bucket_secs.clamp(0.1, 30.0);
+        self.bucket_secs = if self.bucket_secs.is_finite() {
+            self.bucket_secs.clamp(0.1, 30.0)
+        } else {
+            1.0
+        };
         self
     }
 }
@@ -136,7 +140,10 @@ impl SeekPreviewEngine {
     /// Parse a WebVTT storyboard file into sorted `StoryboardCue`s for Tier-2 lookups.
     pub fn load_webvtt_storyboard(&mut self, vtt: &str) -> usize {
         self.storyboard.clear();
-        let mut lines = vtt.lines().peekable();
+        if vtt.len() > 1024 * 1024 {
+            return 0;
+        }
+        let mut lines = vtt.lines();
         while let Some(raw) = lines.next() {
             let line = raw.trim();
             if let Some((start_s, end_s)) = line.split_once("-->") {
@@ -146,22 +153,30 @@ impl SeekPreviewEngine {
                 ) else {
                     continue;
                 };
+                if end <= start {
+                    continue;
+                }
                 if let Some(payload) = lines.next() {
                     let p = payload.trim();
                     if let Some((uri, frag)) = p.split_once("#xywh=") {
-                        let nums: Vec<u32> = frag
+                        let nums: Option<Vec<u32>> = frag
                             .split(',')
-                            .filter_map(|n| n.trim().parse::<u32>().ok())
+                            .map(|n| n.trim().parse().ok())
                             .collect();
-                        if nums.len() == 4 {
+                        if let Some([x, y, w, h]) = nums.as_deref() {
+                            if uri.is_empty() || *w == 0 || *h == 0 ||
+                                x.checked_add(*w).is_none() || y.checked_add(*h).is_none()
+                            {
+                                continue;
+                            }
                             self.storyboard.push(StoryboardCue {
                                 start_secs: start,
                                 end_secs: end,
                                 uri: uri.to_string(),
-                                x: nums[0],
-                                y: nums[1],
-                                w: nums[2],
-                                h: nums[3],
+                                x: *x,
+                                y: *y,
+                                w: *w,
+                                h: *h,
                             });
                         }
                     }
@@ -175,20 +190,21 @@ impl SeekPreviewEngine {
 
     fn parse_vtt_ts(s: &str) -> Option<f64> {
         let parts: Vec<&str> = s.split(':').collect();
-        match parts.len() {
+        let total = match parts.len() {
             2 => {
                 let m: f64 = parts[0].parse().ok()?;
                 let sec: f64 = parts[1].parse().ok()?;
-                Some(m * 60.0 + sec)
+                m * 60.0 + sec
             }
             3 => {
                 let h: f64 = parts[0].parse().ok()?;
                 let m: f64 = parts[1].parse().ok()?;
                 let sec: f64 = parts[2].parse().ok()?;
-                Some(h * 3600.0 + m * 60.0 + sec)
+                h * 3600.0 + m * 60.0 + sec
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        (total.is_finite() && total >= 0.0).then_some(total)
     }
 
     fn lookup_storyboard(&self, ts_secs: f64) -> Option<StoryboardCue> {
@@ -209,6 +225,9 @@ impl SeekPreviewEngine {
 
     /// Insert a decoded/compressed tile into Tier-1 RAM cache with strict tile-count & byte-budget LRU eviction.
     pub fn put_tile(&mut self, tile: ThumbnailTile) {
+        if !self.accepts_tile(tile.timestamp_secs, tile.width, tile.height, tile.data.len()) {
+            return;
+        }
         let bucket = self.quantize(tile.timestamp_secs);
         let tile_bytes = tile.data.len();
 
@@ -241,6 +260,17 @@ impl SeekPreviewEngine {
         self.stats.cached_bytes = self.cached_bytes;
     }
 
+    pub fn accepts_tile(&self, timestamp: f64, width: u32, height: u32, len: usize) -> bool {
+        timestamp.is_finite() && timestamp >= 0.0 &&
+            width > 0 && width <= self.cfg.max_dim &&
+            height > 0 && height <= self.cfg.max_dim &&
+            len > 0 && len <= self.cfg.max_ram_bytes
+    }
+
+    pub fn cached_tile(&self, timestamp: f64) -> Option<&[u8]> {
+        self.tiles.get(&self.quantize(timestamp)).map(|tile| tile.data.as_slice())
+    }
+
     /// Resolve a hover-bar preview request through the 4-tier hierarchy.
     pub fn resolve_hover(
         &mut self,
@@ -248,7 +278,7 @@ impl SeekPreviewEngine {
         is_network_stream: bool,
         in_demux_or_spool_cache: bool,
     ) -> PreviewResolution {
-        if !self.cfg.enabled {
+        if !self.cfg.enabled || !ts_secs.is_finite() || ts_secs < 0.0 {
             return PreviewResolution::SkippedByPolicy;
         }
         if is_network_stream && self.cfg.network_policy == PreviewNetworkPolicy::Off {

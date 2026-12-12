@@ -454,7 +454,7 @@ if posix
     else
         sources += files('osdep/subprocess-dummy.c')
     endif
-    sources += files('input/ipc_mpvx.c',
+    sources += files('input/ipc-unix.c',
                      'osdep/poll_wrapper.c',
                      'osdep/terminal-unix.c',
                      'sub/filter_regex_rust.c')

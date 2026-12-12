@@ -134,7 +134,7 @@ pub struct MpvxNetStats {
     pub seekable: bool,
 }
 
-pub struct MpvxNetStream(ResilientHttpStream);
+pub struct MpvxNetStream(parking_lot::Mutex<ResilientHttpStream>);
 
 #[no_mangle]
 pub unsafe extern "C" fn mpvx_net_open(
@@ -178,7 +178,7 @@ pub unsafe extern "C" fn mpvx_net_open(
     }
 
     match runtime().block_on(ResilientHttpStream::open(url_str, scfg)) {
-        Ok(stream) => Box::into_raw(Box::new(MpvxNetStream(stream))),
+        Ok(stream) => Box::into_raw(Box::new(MpvxNetStream(parking_lot::Mutex::new(stream)))),
         Err(e) => {
             set_last_error(e.to_string());
             std::ptr::null_mut()
@@ -192,11 +192,11 @@ pub unsafe extern "C" fn mpvx_net_read(
     buf: *mut u8,
     len: usize,
 ) -> i64 {
-    if stream.is_null() || buf.is_null() {
+    if stream.is_null() || buf.is_null() || len > isize::MAX as usize {
         return MpvxStatus::ErrInvalidArg as i64;
     }
     let dst = slice::from_raw_parts_mut(buf, len);
-    match runtime().block_on((*stream).0.read(dst)) {
+    match runtime().block_on((*stream).0.lock().read(dst)) {
         Ok(n) => n as i64,
         Err(e) => {
             set_last_error(e.to_string());
@@ -211,7 +211,7 @@ pub unsafe extern "C" fn mpvx_net_seek(stream: *mut MpvxNetStream, offset: u64) 
         if stream.is_null() {
             return MpvxStatus::ErrInvalidArg;
         }
-        match runtime().block_on((*stream).0.seek(offset)) {
+        match runtime().block_on((*stream).0.lock().seek(offset)) {
             Ok(()) => MpvxStatus::Ok,
             Err(e) => {
                 set_last_error(e.to_string());
@@ -229,7 +229,10 @@ pub unsafe extern "C" fn mpvx_net_stats(
     if stream.is_null() || out_stats.is_null() {
         return MpvxStatus::ErrInvalidArg;
     }
-    let s = (*stream).0.stats();
+    let Some(locked) = (*stream).0.try_lock() else {
+        return MpvxStatus::ErrEmpty;
+    };
+    let s = locked.stats();
     *out_stats = MpvxNetStats {
         bytes_downloaded: s.bytes_downloaded,
         reconnect_count: s.reconnect_count,
@@ -366,7 +369,7 @@ pub unsafe extern "C" fn mpvx_spool_open(
     let Some(p) = cstr_opt(path) else {
         return std::ptr::null_mut();
     };
-    match runtime().block_on(AsyncDiskSpool::open(p, max_bytes)) {
+    match runtime().block_on(AsyncDiskSpool::open_temporary(std::path::Path::new(&p), max_bytes)) {
         Ok(s) => Box::into_raw(Box::new(MpvxDiskSpool(s))),
         Err(e) => {
             set_last_error(e.to_string());
@@ -435,6 +438,10 @@ pub struct MpvxWsola {
 
 #[no_mangle]
 pub extern "C" fn mpvx_audio_ring_create(capacity_samples: usize) -> *mut MpvxAudioRing {
+    if capacity_samples > 16 * 1024 * 1024 {
+        set_last_error("audio ring exceeds the 16 Mi sample limit");
+        return std::ptr::null_mut();
+    }
     Box::into_raw(Box::new(MpvxAudioRing(SpscAudioRing::new(capacity_samples))))
 }
 
@@ -444,7 +451,7 @@ pub unsafe extern "C" fn mpvx_audio_ring_write(
     samples: *const f32,
     count: usize,
 ) -> usize {
-    if ring.is_null() || samples.is_null() {
+    if ring.is_null() || samples.is_null() || count > isize::MAX as usize / size_of::<f32>() {
         return 0;
     }
     (*ring).0.write(slice::from_raw_parts(samples, count))
@@ -456,7 +463,7 @@ pub unsafe extern "C" fn mpvx_audio_ring_read(
     out_samples: *mut f32,
     count: usize,
 ) -> usize {
-    if ring.is_null() || out_samples.is_null() {
+    if ring.is_null() || out_samples.is_null() || count > isize::MAX as usize / size_of::<f32>() {
         return 0;
     }
     (*ring).0.read(slice::from_raw_parts_mut(out_samples, count))
@@ -756,7 +763,7 @@ pub unsafe extern "C" fn mpvx_preview_load_vtt(
     vtt_text: *const c_char,
     len: usize,
 ) -> usize {
-    if prev.is_null() || vtt_text.is_null() {
+    if prev.is_null() || vtt_text.is_null() || len > 1024 * 1024 {
         return 0;
     }
     let bytes = slice::from_raw_parts(vtt_text as *const u8, len);
@@ -778,14 +785,39 @@ pub unsafe extern "C" fn mpvx_preview_put_tile(
     if prev.is_null() || data.is_null() {
         return MpvxStatus::ErrInvalidArg;
     }
-    let vec = slice::from_raw_parts(data, len).to_vec();
-    (*prev).0.lock().put_tile(ThumbnailTile {
+    let mut engine = (*prev).0.lock();
+    if !engine.accepts_tile(ts_secs, w, h, len) {
+        return MpvxStatus::ErrInvalidArg;
+    }
+    engine.put_tile(ThumbnailTile {
         timestamp_secs: ts_secs,
         width: w,
         height: h,
-        data: vec,
+        data: slice::from_raw_parts(data, len).to_vec(),
     });
     MpvxStatus::Ok
+}
+
+/// Copy an already-decoded preview tile without exposing Rust-owned memory.
+#[no_mangle]
+pub unsafe extern "C" fn mpvx_preview_copy_tile(
+    prev: *mut MpvxPreview,
+    ts_secs: f64,
+    out: *mut u8,
+    capacity: usize,
+) -> i64 {
+    if prev.is_null() || !ts_secs.is_finite() || ts_secs < 0.0 {
+        return MpvxStatus::ErrInvalidArg as i64;
+    }
+    let engine = (*prev).0.lock();
+    let Some(data) = engine.cached_tile(ts_secs) else {
+        return MpvxStatus::ErrEmpty as i64;
+    };
+    if out.is_null() || capacity < data.len() {
+        return data.len() as i64;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    data.len() as i64
 }
 
 #[no_mangle]
@@ -796,7 +828,7 @@ pub unsafe extern "C" fn mpvx_preview_query(
     in_cache: bool,
     out_res: *mut MpvxPreviewResult,
 ) -> MpvxStatus {
-    if prev.is_null() || out_res.is_null() {
+    if prev.is_null() || out_res.is_null() || !ts_secs.is_finite() || ts_secs < 0.0 {
         return MpvxStatus::ErrInvalidArg;
     }
     let res = (*prev)

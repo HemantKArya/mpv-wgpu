@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "mpvx.h"
 #include "audio/filter/af_scaletempo2_internals.h"
 
@@ -10,7 +11,13 @@ int64_t mpvx_cookies_file_to_header(const char *netscape_txt, size_t len, char *
 mpvx_regex_t *sd_filter_regex_rust_compile(const char *pattern);
 bool sd_filter_regex_rust_match(const mpvx_regex_t *re, const char *text, size_t len);
 void sd_filter_regex_rust_free(mpvx_regex_t *re);
-mpvx_ipc_server_t *mpv_ipc_rust_start(const char *socket_path);
+static void ignore_command(uint64_t client, const char *json, size_t len, void *userdata)
+{
+    (void)client;
+    (void)json;
+    (void)len;
+    (void)userdata;
+}
 
 int main(void) {
     assert(mpvx_init(2) == MPVX_OK);
@@ -62,11 +69,13 @@ int main(void) {
     sd_filter_regex_rust_free(re);
     printf("[PARITY 3/4] sd_filter_regex (?im REG_ICASE|REG_NEWLINE + O(n) safe): OK\n");
 
-    /* 4. Upstream IPC server bridge */
-    mpvx_ipc_server_t *srv = mpv_ipc_rust_start("/tmp/mpvx_parity_ipc.sock");
+    /* 4. Standalone Rust IPC ABI. The player uses upstream mpv IPC. */
+    char socket_path[80];
+    snprintf(socket_path, sizeof(socket_path), "/tmp/mpvx-parity-%ld.sock", (long)getpid());
+    mpvx_ipc_server_t *srv = mpvx_ipc_start(socket_path, 32, ignore_command, NULL);
     assert(srv != NULL);
     mpvx_ipc_stop(srv);
-    printf("[PARITY 4/4] mp_init_ipc / mpv_ipc_rust_start + mpvx_ipc_stop: OK\n");
+    printf("[PARITY 4/4] Standalone mpvx IPC start and stop: OK\n");
 
     printf("100%% UPSTREAM SYMBOL PARITY SUITE PASSED!\n");
     return 0;

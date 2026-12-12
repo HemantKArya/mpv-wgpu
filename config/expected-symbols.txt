@@ -29,3 +29,4 @@ mpvx_preview_create
 mpvx_preview_load_vtt
 mpvx_preview_put_tile
 mpvx_preview_query
+mpvx_preview_copy_tile

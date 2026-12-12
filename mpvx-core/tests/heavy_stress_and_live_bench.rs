@@ -194,8 +194,13 @@ async fn stress_chaos_network_recovery() {
                     // Deliver 64 KiB then drop connection abruptly!
                     let end = (start_off + 64 * 1024).min(total);
                     let status = if start_off == 0 { "200 OK" } else { "206 Partial Content" };
+                    let range = if start_off == 0 {
+                        String::new()
+                    } else {
+                        format!("Content-Range: bytes {start_off}-{}/{total}\r\n", total - 1)
+                    };
                     let hdr = format!(
-                        "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\n{range}Accept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         total - start_off
                     );
                     let _ = sock.write_all(hdr.as_bytes()).await;
@@ -204,7 +209,8 @@ async fn stress_chaos_network_recovery() {
                 _ => {
                     // Final resume delivering remainder
                     let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start_off}-{}/{total}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
                         total - start_off
                     );
                     let _ = sock.write_all(hdr.as_bytes()).await;

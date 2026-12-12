@@ -138,6 +138,10 @@ impl ProxyEngine {
         }
     }
 
+    pub(crate) fn is_configured(&self) -> bool {
+        self.proxy_url.is_some()
+    }
+
     /// Returns a log-safe representation of the proxy URL with credentials redacted.
     pub fn redacted_proxy(&self) -> Option<String> {
         self.proxy_url.as_ref().map(|raw| {

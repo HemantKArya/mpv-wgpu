@@ -19,6 +19,7 @@ typedef struct mpvx_stream_priv {
     mpvx_net_stream_t *net;
     mpvx_disk_spool_t *spool;
     uint64_t pos;
+    uint64_t net_pos;
     uint64_t size;
     bool seekable;
 } mpvx_stream_priv_t;
@@ -45,7 +46,6 @@ mpvx_stream_priv_t *mpvx_stream_bridge_open(const char *url, const char *spool_p
     cfg.max_retries = 8;
     cfg.base_backoff_ms = 250;
     cfg.max_backoff_ms = 12000;
-    cfg.enable_http3 = true;
     cfg.enable_http2 = true;
     cfg.user_agent = "mpvx/0.2 (mpv Rust HTTP/2+3)";
 
@@ -61,7 +61,7 @@ mpvx_stream_priv_t *mpvx_stream_bridge_open(const char *url, const char *spool_p
     }
     priv->net = net;
 
-    mpvx_net_stats_t st;
+    mpvx_net_stats_t st = {0};
     if (mpvx_net_stats(net, &st) == MPVX_OK) {
         priv->size = st.content_length;
         priv->seekable = st.seekable;
@@ -69,7 +69,7 @@ mpvx_stream_priv_t *mpvx_stream_bridge_open(const char *url, const char *spool_p
         priv->size = UINT64_MAX;
     }
 
-    if (spool_path && spool_max_bytes > 0) {
+    if (priv->seekable && spool_path && spool_max_bytes > 0) {
         priv->spool = mpvx_spool_open(spool_path, spool_max_bytes);
     }
     return priv;
@@ -90,12 +90,19 @@ int64_t mpvx_stream_bridge_read(mpvx_stream_priv_t *priv, uint8_t *buf, size_t l
         }
     }
 
+    if (priv->net_pos != priv->pos) {
+        mpvx_status_t ret = mpvx_net_seek(priv->net, priv->pos);
+        if (ret != MPVX_OK)
+            return ret;
+        priv->net_pos = priv->pos;
+    }
     int64_t n = mpvx_net_read(priv->net, buf, len);
     if (n > 0) {
         if (priv->spool) {
             (void)mpvx_spool_write(priv->spool, priv->pos, buf, (size_t)n);
         }
         priv->pos += (uint64_t)n;
+        priv->net_pos += (uint64_t)n;
     }
     return n;
 }
@@ -108,6 +115,7 @@ mpvx_status_t mpvx_stream_bridge_seek(mpvx_stream_priv_t *priv, uint64_t offset)
     mpvx_status_t st = mpvx_net_seek(priv->net, offset);
     if (st == MPVX_OK) {
         priv->pos = offset;
+        priv->net_pos = offset;
     }
     return st;
 }
@@ -136,6 +144,8 @@ static int mpvx_fill_buffer(struct stream *s, void *buffer, int max_len)
     if (!priv || max_len <= 0)
         return 0;
     int64_t n = mpvx_stream_bridge_read(priv, (uint8_t *)buffer, (size_t)max_len);
+    if (n < 0)
+        MP_ERR(s, "mpvx HTTP read failed: %s\n", mpvx_last_error());
     if (n <= 0)
         return 0;
     return (int)n;
@@ -176,7 +186,9 @@ static int mpvx_open(struct stream *s)
     /* Fall back cleanly to libcurl/FFmpeg when custom headers, cookies, or referrer are set. */
     if ((opts->http_header_fields && opts->http_header_fields[0]) ||
         opts->cookies_enabled ||
-        (opts->referrer && opts->referrer[0])) {
+        (opts->referrer && opts->referrer[0]) ||
+        opts->tls_ca_file || opts->tls_cert_file || opts->tls_key_file ||
+        !opts->tls_verify) {
         return STREAM_UNSUPPORTED;
     }
 
@@ -185,9 +197,8 @@ static int mpvx_open(struct stream *s)
 
     mpvx_net_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    uint32_t timeout_ms = opts->timeout > 0 ? (uint32_t)(opts->timeout * 1000.0) : 15000u;
-    if (timeout_ms < 1000u)
-        timeout_ms = 1000u;
+    double requested_ms = opts->timeout > 0 ? opts->timeout * 1000.0 : 15000.0;
+    uint32_t timeout_ms = (uint32_t)MPCLAMP(requested_ms, 1000.0, UINT32_MAX);
     cfg.connect_timeout_ms = timeout_ms;
     cfg.read_timeout_ms = timeout_ms;
     cfg.max_retries = (uint32_t)(opts->mpvx_net_max_retries >= 0 ? opts->mpvx_net_max_retries : 8);
@@ -212,7 +223,7 @@ static int mpvx_open(struct stream *s)
     }
     priv->net = net;
 
-    mpvx_net_stats_t st;
+    mpvx_net_stats_t st = {0};
     if (mpvx_net_stats(net, &st) == MPVX_OK) {
         priv->size = st.content_length;
         priv->seekable = st.seekable;
@@ -220,7 +231,8 @@ static int mpvx_open(struct stream *s)
         priv->size = UINT64_MAX;
     }
 
-    if (opts->mpvx_spool_path && opts->mpvx_spool_path[0] && opts->mpvx_spool_max_bytes > 0) {
+    if (priv->seekable && opts->mpvx_spool_path && opts->mpvx_spool_path[0] &&
+        opts->mpvx_spool_max_bytes > 0) {
         priv->spool = mpvx_spool_open(opts->mpvx_spool_path, (uint64_t)opts->mpvx_spool_max_bytes);
         if (priv->spool) {
             MP_VERBOSE(s, "mpvx disk spool active at %s (max %" PRId64 " bytes)\n",

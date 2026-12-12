@@ -59,6 +59,7 @@
 #include "video/out/vo.h"
 
 #include "core.h"
+#include "seek_preview_native.h"
 #include "command.h"
 
 // Called from the demuxer thread if a new packet is available, or other changes.
@@ -1827,6 +1828,13 @@ static void play_current_file(struct MPContext *mpctx)
     if (mpctx->stop_play || !mpctx->playlist->current)
         return;
 
+    mp_seek_preview_uninit(mpctx->seek_preview);
+    mpctx->seek_preview = NULL;
+    struct playlist_entry *starting_entry = mpctx->playlist->current;
+    bool resume_mpvx = starting_entry->mpvx_resume_pending;
+    double resume_offset = starting_entry->mpvx_resume_offset;
+    starting_entry->mpvx_resume_pending = false;
+
     mpv_event_start_file start_event = {
         .playlist_entry_id = mpctx->playlist->current->id,
     };
@@ -2102,6 +2110,8 @@ static void play_current_file(struct MPContext *mpctx)
 
     // (Not get_play_start_pts(), which would always trigger a seek.)
     double play_start_pts = rel_time_to_abs(mpctx, opts->play_start);
+    if (resume_mpvx && mpctx->demuxer->seekable)
+        play_start_pts = get_start_time(mpctx, 1) + resume_offset;
 
     // Backward playback -> start from end by default.
     if (play_start_pts == MP_NOPTS_VALUE && opts->play_dir < 0)

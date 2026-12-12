@@ -1,6 +1,6 @@
 # mpvx C11 FFI & Native API Reference
 
-All Rust subsystems are exposed through a single C11 header (`include/mpvx.h`, ABI version `1`) and the native zero-Lua seek-preview header (`mpv/player/seek_preview_native.h`). Every FFI entrypoint guards against Rust panics (`catch_unwind`) and returns explicit `mpvx_status_t` codes; detailed per-thread diagnostics are available via `mpvx_last_error()`.
+All Rust subsystems are exposed through a single C11 header (`include/mpvx.h`, ABI version `1`) and the native zero-Lua seek-preview header (`mpv/player/seek_preview_native.h`). Status codes and buffer ownership are defined in the header. Per-thread diagnostics are available via `mpvx_last_error()`. Close a handle only after all users of that handle have stopped.
 
 ## Core Lifecycle
 - `mpvx_status_t mpvx_init(uint32_t worker_threads)` — Initializes the global multi-threaded Tokio runtime (pass `0` for default 4 worker threads; idempotent).
@@ -31,6 +31,16 @@ Low-level Rust FFI (`include/mpvx.h`):
 High-level native player controller (`mpv/player/seek_preview_native.h`):
 - `mp_seek_preview_init`, `mp_seek_preview_attach_vtt`, `mp_seek_preview_store_tile`, `mp_seek_preview_on_hover`, `mp_seek_preview_uninit`.
 
+Player commands for embedding apps:
+
+- `seek-preview-store-image <seconds> <width> <height> <base64>` puts an encoded image into the current file's cache.
+- `seek-preview-image <seconds>` returns a libmpv node map with a byte array named `data` on a cache hit. A miss has no image result. An FFI client can instead call `mpvx_preview_copy_tile` to copy bytes into its own buffer.
+- `seek-preview-request <seconds>` returns tier and geometry metadata. Demux-cache and worker results identify possible work; the player does not yet decode those misses.
+- `mpvx-update-url <http-or-https-url>` reloads the current entry, preserving the playlist and its options, and seeks back to the previous relative position when the replacement is seekable.
+
+`mpvx_spool_open` requires an unused writable path and creates a temporary file. It will never truncate an existing path. Keep the spool disabled when testing with previously released SDKs.
+
+
 ## 4. Audio Ring & SIMD WSOLA (`mpv-audio`)
 - `mpvx_audio_ring_create` / `write` / `read` / `available` / `destroy` — Wait-free SPSC `f32` ring buffer.
 - `mpvx_wsola_create(sample_rate, channels, playback_rate)` / `set_rate` / `process` / `reset` / `destroy` — Multi-channel (`1..16`) AVX2/NEON SIMD WSOLA engine.
@@ -44,4 +54,4 @@ High-level native player controller (`mpv/player/seek_preview_native.h`):
 
 ## 6. Async JSON IPC Server (`mpv-ipc`)
 - `mpvx_ipc_start(socket_path, per_client_queue_capacity, on_command, userdata)` / `mpvx_ipc_send_client` / `mpvx_ipc_broadcast_event` / `mpvx_ipc_client_count` / `mpvx_ipc_stop`.
-- Upstream drop-in C11 shim (`mpv/input/ipc_mpvx.c`): `mp_init_ipc`, `mp_uninit_ipc`, `mp_ipc_start_anon_client`.
+- libmpv uses upstream JSON IPC to execute player commands and emit events. The Rust server is a standalone callback API. Its Windows listener only binds to loopback, and on Unix it requires an unused socket path.

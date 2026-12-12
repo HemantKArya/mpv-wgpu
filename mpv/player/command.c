@@ -32,6 +32,7 @@
 #include <subrandr/subrandr.h>
 #endif
 #include <libavutil/avstring.h>
+#include <libavutil/base64.h>
 #include <libavutil/common.h>
 #include <libavutil/timecode.h>
 
@@ -1748,7 +1749,7 @@ static int mp_property_mpvx_seek_preview_ready(void *ctx, struct m_property *pro
                                                int action, void *arg)
 {
     MPContext *mpctx = ctx;
-    return m_property_bool_ro(action, arg, mpctx->seek_preview != NULL);
+    return m_property_bool_ro(action, arg, mpctx->opts->seek_preview != 0);
 }
 
 static int mp_property_mpvx_net_stats(void *ctx, struct m_property *prop,
@@ -7680,14 +7681,29 @@ static void cmd_flush_status_line(void *p)
 }
 
 
+static bool ensure_seek_preview(struct MPContext *mpctx)
+{
+    if (!mpctx->opts->seek_preview)
+        return false;
+    if (!mpctx->seek_preview) {
+        mp_seek_preview_opts_t options = {
+            .enabled = true,
+            .max_dim = mpctx->opts->seek_preview_size,
+            .max_tiles = mpctx->opts->seek_preview_cache,
+            .max_ram_bytes = 24u * 1024u * 1024u,
+            .network_policy = mpctx->opts->seek_preview_network,
+        };
+        mpctx->seek_preview = mp_seek_preview_init(&options);
+    }
+    return mpctx->seek_preview != NULL;
+}
+
 static void cmd_seek_preview_attach_vtt(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
     const char *vtt = cmd->args[0].v.s;
-    if (!mpctx->seek_preview)
-        mpctx->seek_preview = mp_seek_preview_init(NULL);
-    if (!mpctx->seek_preview || !vtt) {
+    if (!vtt || !ensure_seek_preview(mpctx)) {
         cmd->success = false;
         return;
     }
@@ -7704,9 +7720,7 @@ static void cmd_seek_preview_store_tile(void *p)
     int width = cmd->args[1].v.i;
     int height = cmd->args[2].v.i;
     const char *payload = cmd->args[3].v.s;
-    if (!mpctx->seek_preview)
-        mpctx->seek_preview = mp_seek_preview_init(NULL);
-    if (!mpctx->seek_preview || width <= 0 || height <= 0 || !payload) {
+    if (width <= 0 || height <= 0 || !payload || !ensure_seek_preview(mpctx)) {
         cmd->success = false;
         return;
     }
@@ -7721,9 +7735,7 @@ static void cmd_seek_preview_request(void *p)
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
     double ts = cmd->args[0].v.d;
-    if (!mpctx->seek_preview)
-        mpctx->seek_preview = mp_seek_preview_init(NULL);
-    if (!mpctx->seek_preview) {
+    if (!isfinite(ts) || ts < 0 || !ensure_seek_preview(mpctx)) {
         cmd->success = false;
         return;
     }
@@ -7765,31 +7777,75 @@ static void cmd_seek_preview_request(void *p)
     node_map_add_double(res, "timestamp", ts);
 }
 
+static void cmd_seek_preview_store_image(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    double ts = cmd->args[0].v.d;
+    int width = cmd->args[1].v.i;
+    int height = cmd->args[2].v.i;
+    const char *payload = cmd->args[3].v.s;
+    size_t len = payload ? strlen(payload) : 0;
+    if (!len || len > 8 * 1024 * 1024 || width <= 0 || height <= 0 ||
+        !isfinite(ts) || ts < 0 || !ensure_seek_preview(mpctx)) {
+        cmd->success = false;
+        return;
+    }
+    size_t capacity = (len / 4 + 1) * 3;
+    uint8_t *data = talloc_array(NULL, uint8_t, capacity);
+    int size = av_base64_decode(data, payload, capacity);
+    cmd->success = size > 0 && mp_seek_preview_store_tile(mpctx->seek_preview,
+        ts, width, height, data, size) == MPVX_OK;
+    talloc_free(data);
+}
+
+static void cmd_seek_preview_image(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    double ts = cmd->args[0].v.d;
+    bool network = mpctx->demuxer && mpctx->demuxer->is_network;
+    if (!isfinite(ts) || ts < 0 || !ensure_seek_preview(mpctx) ||
+        (network && mpctx->opts->seek_preview_network == 2)) {
+        cmd->success = false;
+        return;
+    }
+    int64_t size = mp_seek_preview_copy_tile(mpctx->seek_preview, ts, NULL, 0);
+    if (size <= 0)
+        return;
+    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+    struct mpv_byte_array *image =
+        node_map_add(&cmd->result, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
+    image->data = talloc_size(image, size);
+    image->size = size;
+    cmd->success = mp_seek_preview_copy_tile(mpctx->seek_preview, ts,
+                                            image->data, size) == size;
+}
+
 static void cmd_mpvx_update_url(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
     const char *new_url = cmd->args[0].v.s;
-    if (!new_url || !new_url[0]) {
+    struct playlist_entry *entry = mpctx->playing;
+    if (!new_url || !entry || entry != mpctx->playlist->current ||
+        !mpctx->demuxer || mpctx->stop_play == PT_QUIT ||
+        (strncmp(new_url, "http://", 7) && strncmp(new_url, "https://", 8))) {
         cmd->success = false;
         return;
     }
 
-    /* Persist on this player's mpvx-stream-url option. */
-    m_config_set_option_cli(mpctx->mconfig, bstr0("mpvx-stream-url"), bstr0(new_url), 0);
+    double pts = get_current_time(mpctx);
+    entry->mpvx_resume_pending = mpctx->demuxer->seekable && isfinite(pts) &&
+                                 pts != MP_NOPTS_VALUE;
+    if (entry->mpvx_resume_pending)
+        entry->mpvx_resume_offset = MPMAX(0, pts - get_start_time(mpctx, 1));
 
-    /* If a file is actively playing, hot-swap the URL preserving current playback PTS. */
-    if (mpctx->filename) {
-        void *tmp = talloc_new(NULL);
-        double pts = mpctx->playback_pts;
-        char *cmd_str = (pts != MP_NOPTS_VALUE && pts >= 0)
-            ? talloc_asprintf(tmp, "loadfile \"%s\" replace -1 start=%.3f", new_url, pts)
-            : talloc_asprintf(tmp, "loadfile \"%s\" replace", new_url);
-        struct mp_cmd *load_cmd = mp_input_parse_cmd(mpctx->input, bstr0(cmd_str), "mpvx-update-url");
-        if (load_cmd)
-            mp_input_queue_cmd(mpctx->input, load_cmd);
-        talloc_free(tmp);
-    }
+    // Updating the existing entry preserves its options and the rest of the queue.
+    talloc_free(entry->filename);
+    entry->filename = talloc_strdup(entry, new_url);
+    entry->reloading = true;
+    mp_set_playlist_entry(mpctx, entry);
 }
 
 static void cmd_notify_property(void *p)
@@ -8383,6 +8439,10 @@ const struct mp_cmd_def mp_cmds[] = {
           {"height", OPT_INT(v.i)},
           {"data", OPT_STRING(v.s)} } },
     { "seek-preview-request", cmd_seek_preview_request, { {"timestamp", OPT_DOUBLE(v.d)} } },
+    { "seek-preview-store-image", cmd_seek_preview_store_image, {
+          {"timestamp", OPT_DOUBLE(v.d)}, {"width", OPT_INT(v.i)},
+          {"height", OPT_INT(v.i)}, {"base64", OPT_STRING(v.s)} } },
+    { "seek-preview-image", cmd_seek_preview_image, { {"timestamp", OPT_DOUBLE(v.d)} } },
     { "mpvx-update-url", cmd_mpvx_update_url, { {"url", OPT_STRING(v.s)} } },
 
     {0}

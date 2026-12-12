@@ -98,17 +98,15 @@ impl ShardedPacketFreelist {
             return;
         };
 
-        let current_cached = self.cached_bytes.load(Ordering::Relaxed);
-        if current_cached.saturating_add(cap) > self.max_cached_bytes {
-            return;
-        }
-
         buf.clear();
         let shard = &self.shards[self.shard_index()];
         let mut bins = shard.bins.lock();
-        if bins[cls].len() < 64 {
+        if bins[cls].len() < 64 && self.cached_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cached| cached.checked_add(cap).filter(|&n| n <= self.max_cached_bytes),
+        ).is_ok() {
             bins[cls].push(buf);
-            self.cached_bytes.fetch_add(cap, Ordering::Relaxed);
         }
     }
 

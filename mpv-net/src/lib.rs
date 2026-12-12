@@ -32,6 +32,17 @@ mod tests {
     }
 
     #[test]
+    fn hls_quoted_codec_lists_keep_both_codecs() {
+        let variants = parse_hls_master(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.4d401e,mp4a.40.2\"\nstream.m3u8\n",
+            Some("https://example.test/hls/master.m3u8"),
+        );
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].codecs, "avc1.4d401e,mp4a.40.2");
+        assert_eq!(variants[0].uri, "https://example.test/hls/stream.m3u8");
+    }
+
+    #[test]
     fn abr_panic_and_hysteresis() {
         let variants = vec![
             MediaVariant { id: "360p".into(), bandwidth_bps: 800_000, width: 640, height: 360, codecs: "avc1".into(), uri: "360.m3u8".into() },
@@ -59,6 +70,39 @@ mod tests {
         assert_ne!(&buf, original);
         aes128_ctr_apply_in_place(&key, &iv, 32, &mut buf).unwrap();
         assert_eq!(&buf, original);
+    }
+
+    #[tokio::test]
+    async fn incorrect_range_responses_do_not_move_the_read_cursor() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let full = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh";
+            let wrong_start = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-7/8\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbcdefgh";
+            for response in [full, full, wrong_start] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                socket.read(&mut request).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let config = StreamConfig {
+            proxy: ProxyEngine::default(),
+            ..StreamConfig::default()
+        };
+        let mut stream = ResilientHttpStream::open(format!("http://{addr}/media"), config).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(stream.seek(3).await, Err(NetError::InvalidRangeResponse { offset: 3 })));
+        }
+        let mut first = [0];
+        assert_eq!(stream.read(&mut first).await.unwrap(), 1);
+        assert_eq!(first, *b"a");
+        stream.seek(8).await.unwrap();
+        assert_eq!(stream.read(&mut first).await.unwrap(), 0);
+        server.await.unwrap();
     }
 
     #[tokio::test]

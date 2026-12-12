@@ -36,6 +36,9 @@ pub enum NetError {
     #[error("HTTP 416 range not satisfiable at offset {offset}")]
     RangeNotSatisfiable { offset: u64 },
 
+    #[error("server returned incompatible media bytes for offset {offset}")]
+    InvalidRangeResponse { offset: u64 },
+
     #[error("proxy error: {0}")]
     ProxyError(String),
 
@@ -79,7 +82,10 @@ impl NetError {
         if err.is_timeout() {
             return NetError::Timeout(timeout);
         }
-        let msg = err.to_string();
+        let mut msg = err.to_string();
+        if let Some(url) = err.url() {
+            msg = msg.replace(url.as_str(), "[redacted URL]");
+        }
         let lower = msg.to_ascii_lowercase();
         if lower.contains("quic") || lower.contains("h3") || lower.contains("udp") {
             return NetError::Http3Transport(msg);

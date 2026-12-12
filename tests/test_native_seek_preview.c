@@ -31,6 +31,13 @@ int main(void) {
     assert(mp_seek_preview_on_hover(ctx, 5.0, true, false, &res) == MPVX_OK);
     assert(res.tier == MPVX_PREVIEW_RAM_HIT);
     assert(res.width == 280 && res.height == 158);
+    assert(mp_seek_preview_copy_tile(ctx, 5.0, NULL, 0) == sizeof(fake_jpeg));
+    uint8_t image[sizeof(fake_jpeg)] = {0};
+    assert(mp_seek_preview_copy_tile(ctx, 5.0, image, 1) == sizeof(fake_jpeg));
+    assert(image[0] == 0);
+    assert(mp_seek_preview_copy_tile(ctx, 5.0, image, sizeof(image)) == sizeof(image));
+    assert(memcmp(image, fake_jpeg, sizeof(image)) == 0);
+    assert(mp_seek_preview_copy_tile(ctx, 15.0, NULL, 0) == MPVX_ERR_EMPTY);
 
     mp_seek_preview_uninit(ctx);
     printf("[NATIVE SEEK PREVIEW C11] 4-tier zero-Lua engine verified (Tier-2 Storyboard -> Tier-1 RAM Hit %ux%u)\n",

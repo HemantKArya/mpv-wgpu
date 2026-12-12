@@ -31,6 +31,9 @@ jobs:
       - name: Run Rust workspace unit tests
         run: cargo test --release --workspace --lib
 
+      - name: Verify matching public and build headers
+        run: git diff --no-index --exit-code include/mpvx.h mpv/include/mpvx.h
+
       - name: Build mpvx-core staticlib
         run: cargo build --release -p mpvx-core
 
@@ -42,7 +45,6 @@ jobs:
             mpv/audio/filter/af_scaletempo2_rust.c \
             mpv/stream/cookies_rust.c \
             mpv/sub/filter_regex_rust.c \
-            mpv/input/ipc_mpvx.c \
             tests/test_upstream_symbol_parity.c \
             target/release/libmpvx_core.a \
             -lpthread -ldl -lm -o test_upstream_symbol_parity
@@ -63,7 +65,6 @@ jobs:
             mpv/audio/filter/af_scaletempo2_rust.c \
             mpv/stream/cookies_rust.c \
             mpv/sub/filter_regex_rust.c \
-            mpv/input/ipc_mpvx.c \
             tests/test_upstream_symbol_parity.c \
             target/release/libmpvx_core.a \
             -framework Security -framework CoreFoundation -lpthread -lm \

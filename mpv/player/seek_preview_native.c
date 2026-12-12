@@ -74,7 +74,7 @@ mpvx_status_t mp_seek_preview_on_hover(
     if (!ctx || !out_res)
         return MPVX_ERR_INVALID_ARG;
     if (!ctx->opts.enabled || !ctx->rust_engine) {
-        out_res->tier = MPVX_PREVIEW_SKIPPED;
+        *out_res = (mpvx_preview_result_t){.tier = MPVX_PREVIEW_SKIPPED};
         return MPVX_OK;
     }
     return mpvx_preview_query(
@@ -84,6 +84,14 @@ mpvx_status_t mp_seek_preview_on_hover(
         in_demux_or_spool_cache,
         out_res
     );
+}
+
+int64_t mp_seek_preview_copy_tile(mp_seek_preview_ctx_t *ctx, double timestamp,
+                                  uint8_t *out, size_t capacity)
+{
+    if (!ctx || !ctx->rust_engine)
+        return MPVX_ERR_INVALID_ARG;
+    return mpvx_preview_copy_tile(ctx->rust_engine, timestamp, out, capacity);
 }
 
 void mp_seek_preview_uninit(mp_seek_preview_ctx_t *ctx)
