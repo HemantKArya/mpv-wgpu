@@ -113,7 +113,7 @@ jobs:
     needs: mobile
     runs-on: macos-15
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           pattern: mpvx-*apple-ios*
           path: inputs
@@ -197,7 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: packages
       - run: |
